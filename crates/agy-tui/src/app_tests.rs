@@ -11085,3 +11085,639 @@ fn copy_tooltip_dismisses_on_scroll_and_pointer_drags_clear_on_cancel_or_esc() {
     assert!(!app.view.drag_selection.active);
     assert!(app.view.copy_tooltip.is_none());
 }
+
+#[test]
+fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
+    use agy_protocol::session::{ToolCallView, UsedCategory, UsedItem};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let draw_app = |term: &mut Terminal<TestBackend>, app: &mut App, now_ms: u64| -> String {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                now_ms,
+            ));
+        })
+        .unwrap();
+        if let Some(fo) = out {
+            app.apply_frame_output(fo);
+        }
+        let buf = term.backend().buffer();
+        let mut lines = Vec::new();
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            for x in 0..buf.area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            lines.push(row);
+        }
+        lines.join("\n")
+    };
+
+    let s1 = sample_session("s1", 1, "Links");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view.home_dir = Some(std::path::PathBuf::from("/home/u"));
+
+    // Seed unique vs colliding Used basenames, plus relative/abs alias and search query noise.
+    let mut used_details = BTreeMap::new();
+    used_details.insert(
+        "files".to_string(),
+        UsedCategory {
+            count: 4,
+            agent_count: 0,
+            items: vec![
+                UsedItem {
+                    name: "unique.rs".into(),
+                    paste_path: Some("/tmp/repo/src/unique.rs".into()),
+                },
+                UsedItem {
+                    name: "alias.rs".into(),
+                    paste_path: Some("/tmp/repo/src/alias.rs".into()),
+                },
+                UsedItem {
+                    name: "alias.rs".into(),
+                    paste_path: Some("src/alias.rs".into()),
+                },
+                UsedItem {
+                    name: "dup.rs".into(),
+                    paste_path: Some("/tmp/repo/a/dup.rs".into()),
+                },
+                UsedItem {
+                    name: "dup.rs".into(),
+                    paste_path: Some("/tmp/repo/b/dup.rs".into()),
+                },
+            ],
+        },
+    );
+    used_details.insert(
+        "search".to_string(),
+        UsedCategory {
+            count: 1,
+            agent_count: 0,
+            items: vec![UsedItem {
+                name: "/tmp/other/unique.rs".into(),
+                paste_path: Some("/tmp/other/unique.rs".into()),
+            }],
+        },
+    );
+    used_details.insert(
+        "web".to_string(),
+        UsedCategory {
+            count: 1,
+            agent_count: 0,
+            items: vec![UsedItem {
+                name: "docs".into(),
+                paste_path: Some("https://example.com/guide".into()),
+            }],
+        },
+    );
+    used_details.insert(
+        "shell".to_string(),
+        UsedCategory {
+            count: 1,
+            agent_count: 0,
+            items: vec![UsedItem {
+                name: "cargo test".into(),
+                paste_path: Some("cargo test".into()),
+            }],
+        },
+    );
+    let unique_map = {
+        let det = app.replica.active_detail.as_mut().unwrap();
+        det.full_margin.used_details = used_details;
+        crate::queries::used::unique_used_files_by_basename(&app.replica, &app.view)
+    };
+    assert_eq!(
+        unique_map.get("unique.rs").map(String::as_str),
+        Some("/tmp/repo/src/unique.rs")
+    );
+    assert_eq!(
+        unique_map.get("alias.rs").map(String::as_str),
+        Some("/tmp/repo/src/alias.rs")
+    );
+    assert!(!unique_map.contains_key("dup.rs"));
+
+    // Seed chat messages (markdown link, backtick unique basename, bare URL, read tool, edit tool with diff).
+    let det = app.replica.active_detail.as_mut().unwrap();
+    det.messages = vec![
+        ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "check files".into(),
+            thought: None,
+            tool_calls: Vec::new(),
+            created_at_ms: 100,
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: "Open [app.rs](file:///tmp/repo/src/app.rs#L10-L20), `unique.rs:5`, `dup.rs`, and https://example.com.".into(),
+            thought: None,
+            tool_calls: vec![
+                ToolCallView {
+                    id: "tc-read".into(),
+                    kind: "read".into(),
+                    verb_active: "Reading".into(),
+                    verb_done: "Read".into(),
+                    badge_glyph: "·".into(),
+                    badge_role: "read".into(),
+                    target: "/tmp/repo/src/lib.rs".into(),
+                    status: "completed".into(),
+                    line_range: Some("L3-L9".into()),
+                    added: 0,
+                    removed: 0,
+                    error_preview: None,
+                    raw_output: None,
+                    expanded: false,
+                },
+                ToolCallView {
+                    id: "tc-edit".into(),
+                    kind: "edit".into(),
+                    verb_active: "Editing".into(),
+                    verb_done: "Edited".into(),
+                    badge_glyph: "·".into(),
+                    badge_role: "edit".into(),
+                    target: "/tmp/repo/src/edit.rs".into(),
+                    status: "completed".into(),
+                    line_range: None,
+                    added: 1,
+                    removed: 1,
+                    error_preview: None,
+                    raw_output: Some("-old\n+new".into()),
+                    expanded: false,
+                },
+                ToolCallView {
+                    id: "tc-r1".into(),
+                    kind: "read".into(),
+                    verb_active: "Reading".into(),
+                    verb_done: "Read".into(),
+                    badge_glyph: "·".into(),
+                    badge_role: "read".into(),
+                    target: "/tmp/repo/src/g1.rs".into(),
+                    status: "completed".into(),
+                    line_range: None,
+                    added: 0,
+                    removed: 0,
+                    error_preview: None,
+                    raw_output: None,
+                    expanded: false,
+                },
+                ToolCallView {
+                    id: "tc-r2".into(),
+                    kind: "read".into(),
+                    verb_active: "Reading".into(),
+                    verb_done: "Read".into(),
+                    badge_glyph: "·".into(),
+                    badge_role: "read".into(),
+                    target: "/tmp/repo/src/g2.rs".into(),
+                    status: "completed".into(),
+                    line_range: None,
+                    added: 0,
+                    removed: 0,
+                    error_preview: None,
+                    raw_output: None,
+                    expanded: false,
+                },
+            ],
+            created_at_ms: 101,
+            is_recovered: false,
+        },
+    ];
+    det.btw_tabs[0].messages = vec![ChatMessage {
+        id: "b1".into(),
+        role: MessageRole::Assistant,
+        text: "Side [side.rs](file:///tmp/repo/src/side.rs#L7)".into(),
+        thought: None,
+        tool_calls: Vec::new(),
+        created_at_ms: 102,
+        is_recovered: false,
+    }];
+    app.view.details_overrides.insert("toolgrp:1:2:tc-r1".into(), true);
+
+    let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    app.view.right_dock_mode = RightDockMode::Btw;
+    let _ = draw_app(&mut term, &mut app, 1_000);
+
+    // Find hitboxes for each link kind.
+    let find_hit = |app: &App, pred: &dyn Fn(&crate::state::view::LinkHitbox) -> bool| {
+        app.view
+            .hit_map
+            .link_hitboxes
+            .iter()
+            .find(|h| pred(h))
+            .cloned()
+            .expect("expected link hitbox")
+    };
+    let app_hit = find_hit(&app, &|h| {
+        h.pane == crate::state::view::PaneId::CenterChat
+            && matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(10), line_end: Some(20) } if raw_path == "/tmp/repo/src/app.rs")
+    });
+    let _unique_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(5), .. } if raw_path == "/tmp/repo/src/unique.rs")
+    });
+    assert!(
+        !app.view
+            .hit_map
+            .link_hitboxes
+            .iter()
+            .any(|h| matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, .. } if raw_path.ends_with("dup.rs")))
+    );
+
+    // 1. Hover renders floating path pill.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_010,
+    );
+    assert!(app.view.hovered_link.is_some());
+    let hovered_screen = draw_app(&mut term, &mut app, 1_010);
+    assert!(hovered_screen.contains("src/app.rs:10-20"), "{hovered_screen}");
+
+    // 2. Right-click copies relative path and copy_tooltip suppresses hover pill.
+    let rclick = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_020,
+    );
+    assert_eq!(rclick, vec![HubCommand::CopyOsc52("src/app.rs:10-20".into())]);
+    app.view.record_clipboard_copy("src/app.rs:10-20", 1_020);
+    let after_copy_screen = draw_app(&mut term, &mut app, 1_025);
+    assert!(after_copy_screen.contains("✓ Copied"));
+    assert!(!after_copy_screen.contains("r-click copy"));
+
+    // Expire copy tooltip and redraw so hitboxes are uncovered before click tests.
+    let _ = draw_app(&mut term, &mut app, 5_000);
+    let app_hit = find_hit(&app, &|h| {
+        h.pane == crate::state::view::PaneId::CenterChat
+            && matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(10), line_end: Some(20) } if raw_path == "/tmp/repo/src/app.rs")
+    });
+    let read_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(3), line_end: Some(9) } if raw_path == "/tmp/repo/src/lib.rs")
+    });
+    let edit_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, .. } if raw_path == "/tmp/repo/src/edit.rs")
+    });
+
+    // 3. Stationary left-click opens file; drag copies without opening (even dragged back to anchor).
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_100,
+    );
+    let up_open = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_110,
+    );
+    assert!(matches!(
+        up_open.as_slice(),
+        [HubCommand::OpenLink { target, is_remote: false, .. }] if target == &app_hit.target
+    ));
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_200,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: app_hit.rect.x + 4,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_210,
+    );
+    let drag_back_up = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_220,
+    );
+    assert!(!drag_back_up.iter().any(|c| matches!(c, HubCommand::OpenLink { .. })));
+
+    // 4. Single Read tool row opens on click; collapsible Edit tool row toggles inline diff on Down(Left).
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: read_hit.rect.x,
+            row: read_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_300,
+    );
+    let read_open = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: read_hit.rect.x,
+            row: read_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_310,
+    );
+    assert!(matches!(
+        read_open.as_slice(),
+        [HubCommand::OpenLink { target, .. }] if target == &read_hit.target
+    ));
+
+    let edit_down = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: edit_hit.rect.x,
+            row: edit_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_320,
+    );
+    let edit_up = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: edit_hit.rect.x,
+            row: edit_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_330,
+    );
+    assert!(edit_down.is_empty() && edit_up.is_empty());
+    assert!(app.is_detail_open("tool:1:1:tc-edit", false));
+    assert!(!edit_hit.can_open);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: edit_hit.rect.x,
+            row: edit_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_010,
+    );
+    let edit_hover_screen = draw_app(&mut term, &mut app, 5_010);
+    assert!(edit_hover_screen.contains("toggle · r-click copy"), "{edit_hover_screen}");
+
+    // Re-query hitboxes after tc-edit expanded above g1.rs/app.rs.
+    let app_hit = find_hit(&app, &|h| {
+        h.pane == crate::state::view::PaneId::CenterChat
+            && matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(10), line_end: Some(20) } if raw_path == "/tmp/repo/src/app.rs")
+    });
+    let url_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::Url(u) if u == "https://example.com")
+    });
+    let g1_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, .. } if raw_path == "/tmp/repo/src/g1.rs")
+    });
+    let btw_hit = find_hit(&app, &|h| {
+        h.pane == crate::state::view::PaneId::BtwPane
+            && matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, line_start: Some(7), .. } if raw_path == "/tmp/repo/src/side.rs")
+    });
+
+    // Toast occlusion suppresses hover pill & hovered_link.
+    app.view.hit_map.toast_rects.push(app_hit.rect);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_020,
+    );
+    assert!(app.view.hovered_link.is_none());
+    app.view.hit_map.toast_rects.clear();
+
+    // Expanded group child row opens on stationary left-click.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: g1_hit.rect.x,
+            row: g1_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_332,
+    );
+    let g1_open = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: g1_hit.rect.x,
+            row: g1_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_336,
+    );
+    assert!(matches!(
+        g1_open.as_slice(),
+        [HubCommand::OpenLink { target, .. }] if target == &g1_hit.target
+    ));
+
+    // 5. /btw link click opens target.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btw_hit.rect.x,
+            row: btw_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_340,
+    );
+    let btw_open = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: btw_hit.rect.x,
+            row: btw_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_350,
+    );
+    assert!(matches!(
+        btw_open.as_slice(),
+        [HubCommand::OpenLink { target, .. }] if target == &btw_hit.target
+    ));
+
+    // 6. Remote mode copies host path for files, still opens https:// URLs.
+    app.view.is_remote = true;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_400,
+    );
+    let remote_file = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: app_hit.rect.x,
+            row: app_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_410,
+    );
+    assert_eq!(remote_file, vec![HubCommand::CopyOsc52("src/app.rs:10-20".into())]);
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Remote session — copied host path")
+    );
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: url_hit.rect.x,
+            row: url_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_420,
+    );
+    let remote_url = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: url_hit.rect.x,
+            row: url_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_430,
+    );
+    assert!(matches!(
+        remote_url.as_slice(),
+        [HubCommand::OpenLink { target, is_remote: true, .. }] if target == &url_hit.target
+    ));
+
+    // 7. Used modal 'o' opens files locally, copies host path in remote mode, opens web URLs, ignores shell names.
+    app.view.is_remote = false;
+    app.modal = AppModal::Used {
+        cursor_idx: 0,
+        item_cursor_idx: 0,
+    };
+    let used_open = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), 1_500);
+    assert!(!app.modal.is_open());
+    assert!(matches!(
+        used_open.as_slice(),
+        [HubCommand::OpenLink {
+            target: crate::markdown::LinkTarget::File { raw_path, .. },
+            is_remote: false,
+            ..
+        }] if raw_path == "/tmp/repo/src/unique.rs"
+    ));
+
+    app.view.is_remote = true;
+    app.modal = AppModal::Used {
+        cursor_idx: 0,
+        item_cursor_idx: 0,
+    };
+    let used_remote = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), 1_510);
+    assert!(!app.modal.is_open());
+    assert_eq!(used_remote, vec![HubCommand::CopyOsc52("src/unique.rs".into())]);
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Remote session — copied host path")
+    );
+
+    app.modal = AppModal::Used {
+        cursor_idx: 5, // "web"
+        item_cursor_idx: 0,
+    };
+    let used_web = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), 1_520);
+    assert!(matches!(
+        used_web.as_slice(),
+        [HubCommand::OpenLink {
+            target: crate::markdown::LinkTarget::Url(u),
+            is_remote: true,
+            ..
+        }] if u == "https://example.com/guide"
+    ));
+
+    app.view.is_remote = false;
+    app.modal = AppModal::Used {
+        cursor_idx: 4, // "shell"
+        item_cursor_idx: 0,
+    };
+    let shell_screen = draw_app(&mut term, &mut app, 5_050);
+    assert!(!shell_screen.contains("o open"));
+    let used_shell = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), 1_530);
+    assert!(used_shell.is_empty());
+    assert!(app.modal.is_open());
+    app.modal = AppModal::None;
+
+    // 8. Hover clears on scroll and stays cleared after redraw when link shifts away.
+    {
+        let det = app.replica.active_detail.as_mut().unwrap();
+        for idx in 0..30 {
+            det.messages.push(ChatMessage {
+                id: format!("pad-{idx}"),
+                role: MessageRole::Assistant,
+                text: format!("filler line {idx}"),
+                thought: None,
+                tool_calls: Vec::new(),
+                created_at_ms: 200 + idx,
+                is_recovered: false,
+            });
+        }
+        det.messages.push(ChatMessage {
+            id: "tail-link".into(),
+            role: MessageRole::Assistant,
+            text: "Tail [tail.rs](file:///tmp/repo/src/tail.rs#L1)".into(),
+            thought: None,
+            tool_calls: Vec::new(),
+            created_at_ms: 300,
+            is_recovered: false,
+        });
+    }
+    let _ = draw_app(&mut term, &mut app, 5_060);
+    let tail_hit = find_hit(&app, &|h| {
+        matches!(&h.target, crate::markdown::LinkTarget::File { raw_path, .. } if raw_path == "/tmp/repo/src/tail.rs")
+    });
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: tail_hit.rect.x,
+            row: tail_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_065,
+    );
+    assert!(app.view.hovered_link.is_some());
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: tail_hit.rect.x,
+            row: tail_hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_070,
+    );
+    assert!(app.view.hovered_link.is_none());
+    let _ = draw_app(&mut term, &mut app, 5_075);
+    assert!(app.view.hovered_link.is_none());
+}

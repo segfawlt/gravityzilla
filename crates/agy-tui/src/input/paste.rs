@@ -1,88 +1,18 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use agy_protocol::session::AttachmentPayload;
-use agy_protocol::wire::normalize_lexical_path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::app::{App, ClipboardPaste, HubCommand, PasteOutcome};
 use crate::state::view::{FocusPane, RightDockMode};
+pub(crate) use crate::terminal_io::{
+    has_protected_canonical_parent, is_protected_attachment_path,
+};
 
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-
-pub(crate) fn is_protected_attachment_path(path: &Path, home: Option<&Path>) -> bool {
-    let norm = normalize_lexical_path(path);
-    if let Some(h) = home {
-        let h_norm = normalize_lexical_path(h);
-        for blocked in [
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".azure",
-            ".kube",
-            ".docker",
-            ".config/gcloud",
-            ".git-credentials",
-        ] {
-            if norm.starts_with(h_norm.join(blocked)) {
-                return true;
-            }
-        }
-    }
-    let mut prev_lower = String::new();
-    for comp in norm.components() {
-        if let Component::Normal(os) = comp {
-            let lower = os.to_string_lossy().to_ascii_lowercase();
-            if (prev_lower == ".config" && lower == "gcloud")
-                || matches!(
-                    lower.as_str(),
-                    ".ssh"
-                        | ".gnupg"
-                        | ".aws"
-                        | ".azure"
-                        | ".kube"
-                        | ".docker"
-                        | ".git-credentials"
-                )
-                || lower.contains("credentials")
-            {
-                return true;
-            }
-            prev_lower = lower;
-        }
-    }
-    if let Some(name) = norm.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with(".env")
-            && !matches!(lower.as_str(), ".env.example" | ".env.sample" | ".env.template")
-        {
-            return true;
-        }
-        if lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.ends_with(".p12")
-            || lower.ends_with(".jks")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn has_protected_canonical_parent(path: &Path, home: Option<&Path>) -> bool {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return false;
-    };
-    let Some(file_name) = path.file_name() else {
-        return false;
-    };
-    let Ok(real_parent) = fs::canonicalize(parent) else {
-        return false;
-    };
-    is_protected_attachment_path(&real_parent.join(file_name), home)
-}
 
 pub(crate) fn media_mime_for_path(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();

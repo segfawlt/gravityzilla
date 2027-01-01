@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::Path;
+
 use agy_protocol::session::CANONICAL_USED_CATEGORIES;
 
 use crate::state::replica::ReplicaStore;
@@ -89,6 +92,53 @@ pub fn active_used_items(
         }
     }
     out
+}
+
+pub fn unique_used_files_by_basename(
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+) -> HashMap<String, String> {
+    let Some(detail) = replica
+        .active_detail
+        .as_ref()
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
+    else {
+        return HashMap::new();
+    };
+    let cwd = crate::queries::sessions::active_cwd(replica, view);
+    let cwd_path = (!cwd.is_empty()).then(|| Path::new(cwd));
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    for key in ["files", "edits"] {
+        let Some(ud) = detail.full_margin.used_details.get(key) else {
+            continue;
+        };
+        for it in &ud.items {
+            let raw_path = it.paste_path.as_deref().unwrap_or(it.name.as_str());
+            let norm_path = crate::terminal_io::resolve_file_link_path(
+                raw_path,
+                cwd_path,
+                view.home_dir.as_deref(),
+            )
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| raw_path.to_string());
+            let Some(base) = Path::new(&norm_path).file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if base.is_empty() {
+                continue;
+            }
+            seen.entry(base.to_string())
+                .and_modify(|slot| {
+                    if slot.as_deref() != Some(norm_path.as_str()) {
+                        *slot = None;
+                    }
+                })
+                .or_insert_with(|| Some(norm_path));
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(k, v)| v.map(|p| (k, p)))
+        .collect()
 }
 
 pub fn format_paste_path(raw: &str, cwd: &str) -> String {

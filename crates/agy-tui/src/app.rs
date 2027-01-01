@@ -113,6 +113,11 @@ pub enum HubCommand {
     WorkspaceAction(WorkspaceActionRequest),
     AgyCommand(AgyCommandRequest),
     CopyOsc52(String),
+    OpenLink {
+        target: crate::markdown::LinkTarget,
+        cwd: Option<PathBuf>,
+        is_remote: bool,
+    },
     ReadClipboard {
         cwd: Option<PathBuf>,
         into_btw: bool,

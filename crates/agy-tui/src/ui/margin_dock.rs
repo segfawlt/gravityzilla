@@ -7,18 +7,20 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{
-    FormattedBlock, format_markdown_blocks, format_markdown_blocks_with_prefix,
-    strip_ansi_clean, wrap_inline_markdown,
+    FormattedBlock, LineLinkSpan, MarkdownLinkCtx, format_markdown_blocks_with_ctx,
+    format_markdown_blocks_with_prefix_and_ctx, strip_ansi_clean, wrap_inline_markdown_with_links,
 };
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
-use crate::state::view::{ClientViewState, FocusPane, RightDockMode, RightDockTabHit, UiHitMap};
+use crate::state::view::{
+    ClientViewState, FocusPane, LinkHitbox, PaneId, RightDockMode, RightDockTabHit, UiHitMap,
+};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::queries::sessions::{active_summary, is_detail_open, shortcuts_visible};
 use crate::queries::telemetry::{
     TelemetryThresholds, health_telemetry, outcome_tone, select_weekly_bucket, session_phase_tone,
 };
-use crate::queries::used::canonical_used_row_summary;
+use crate::queries::used::{canonical_used_row_summary, unique_used_files_by_basename};
 use crate::ui::{
     LABEL_COL, format_elapsed, inner_h_margin, line_plain_text,
     render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width, wrap_display_width,
@@ -1277,6 +1279,7 @@ struct RenderedBtwRow {
     copy_width: u16,
     copy_block_id: String,
     details_toggle: Option<(String, bool)>,
+    links: Vec<LineLinkSpan>,
 }
 
 fn push_btw_simple(rows: &mut Vec<RenderedBtwRow>, line: Line<'static>, plain: String) {
@@ -1288,6 +1291,25 @@ fn push_btw_simple(rows: &mut Vec<RenderedBtwRow>, line: Line<'static>, plain: S
         copy_width: 0,
         copy_block_id: String::new(),
         details_toggle: None,
+        links: Vec::new(),
+    });
+}
+
+fn push_btw_simple_with_links(
+    rows: &mut Vec<RenderedBtwRow>,
+    line: Line<'static>,
+    plain: String,
+    links: Vec<LineLinkSpan>,
+) {
+    rows.push(RenderedBtwRow {
+        line,
+        plain,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        copy_block_id: String::new(),
+        details_toggle: None,
+        links,
     });
 }
 
@@ -1302,7 +1324,9 @@ fn push_btw_formatted_block(
     th: &ThemeStyles,
 ) {
     match blk {
-        FormattedBlock::Line(line, plain) => push_btw_simple(rows, line, plain),
+        FormattedBlock::Line { line, plain, links } => {
+            push_btw_simple_with_links(rows, line, plain, links)
+        }
         FormattedBlock::CodeHeader {
             line,
             plain,
@@ -1333,6 +1357,7 @@ fn push_btw_formatted_block(
                 copy_width,
                 copy_block_id: block_id,
                 details_toggle: None,
+                links: Vec::new(),
             });
         }
     }
@@ -1348,6 +1373,10 @@ fn render_btw_body(
     hit_map: &mut UiHitMap,
 ) -> usize {
     let p = &th.palette;
+    let used_basenames = unique_used_files_by_basename(replica, view);
+    let link_ctx = MarkdownLinkCtx {
+        unique_used_by_basename: Some(&used_basenames),
+    };
     let mut rows: Vec<RenderedBtwRow> = Vec::new();
     let w = area.width as usize;
     let active_tab = replica
@@ -1384,16 +1413,27 @@ fn render_btw_body(
                     };
                     let mut first_row = true;
                     for raw_ln in raw_lines {
-                        for wrapped in wrap_inline_markdown(raw_ln, body_w, body_st, th) {
+                        for (wrapped, mut wrapped_links) in
+                            wrap_inline_markdown_with_links(raw_ln, body_w, body_st, th, &link_ctx)
+                        {
                             let lead_txt = if first_row { tag } else { cont };
                             let lead_st = if first_row { tag_st } else { body_st };
+                            let lead_cols = lead_txt.width() as u16;
+                            for lk in &mut wrapped_links {
+                                lk.col_start = lk.col_start.saturating_add(lead_cols);
+                            }
                             first_row = false;
                             let mut spans = vec![Span::styled(lead_txt.to_string(), lead_st)];
                             spans.extend(wrapped);
                             let plain = line_plain_text(&Line::from(spans.clone()))
                                 .trim_end()
                                 .to_string();
-                            push_btw_simple(&mut rows, Line::from(spans), plain);
+                            push_btw_simple_with_links(
+                                &mut rows,
+                                Line::from(spans),
+                                plain,
+                                wrapped_links,
+                            );
                         }
                     }
                     continue;
@@ -1413,7 +1453,7 @@ fn render_btw_body(
                 for (seg_idx, seg) in segments.into_iter().enumerate() {
                     match seg {
                         MessageSegment::Prose(text) => {
-                            for blk in format_markdown_blocks(&text, "", w, th) {
+                            for blk in format_markdown_blocks_with_ctx(&text, "", w, th, &link_ctx) {
                                 push_btw_formatted_block(
                                     &mut rows,
                                     blk,
@@ -1449,15 +1489,17 @@ fn render_btw_body(
                                 copy_width: 0,
                                 copy_block_id: String::new(),
                                 details_toggle: Some((key, default_open)),
+                                links: Vec::new(),
                             });
                             if expanded {
                                 let detail_prefix = [Span::styled("┃ ", th.quote_bar_style())];
-                                for blk in format_markdown_blocks_with_prefix(
+                                for blk in format_markdown_blocks_with_prefix_and_ctx(
                                     &body,
                                     &detail_prefix,
                                     w,
                                     None,
                                     th,
+                                    &link_ctx,
                                 ) {
                                     push_btw_formatted_block(
                                         &mut rows,
@@ -1538,6 +1580,25 @@ fn render_btw_body(
                 key.clone(),
                 def_open,
             ));
+        }
+        for lk in &row.links {
+            if lk.col_width > 0 && lk.col_start < area.width {
+                let width = lk.col_width.min(area.width.saturating_sub(lk.col_start));
+                if width > 0 {
+                    hit_map.link_hitboxes.push(LinkHitbox {
+                        rect: Rect {
+                            x: area.x + lk.col_start,
+                            y: area.y + rel_y as u16,
+                            width,
+                            height: 1,
+                        },
+                        pane: PaneId::BtwPane,
+                        bounds: area,
+                        target: lk.target.clone(),
+                        can_open: lk.can_open,
+                    });
+                }
+            }
         }
         plain_lines.push(row.plain.clone());
         slice_lines.push(row.line.clone());

@@ -11,7 +11,10 @@ use agy_protocol::wire::{
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
 use agy_tui::state::AppModal;
-use agy_tui::terminal_io::{ClipboardPaste as IoClipboardPaste, TerminalGuard, probe_system_clipboard, write_osc52_to};
+use agy_tui::terminal_io::{
+    ClipboardPaste as IoClipboardPaste, OpenLinkOutcome, TerminalGuard, format_link_copy_text,
+    open_link_detached, probe_system_clipboard, write_osc52_to,
+};
 use agy_tui::theme::ThemeStyles;
 use agy_tui::ui;
 use agy_tui::widgets::dms_theme::live_theme_fingerprint;
@@ -77,6 +80,7 @@ async fn execute_hub_command(
     app: &mut App,
     sse_cursor: &Arc<Mutex<Option<(u64, u64)>>>,
     clip_tx: &mpsc::UnboundedSender<(bool, bool, Result<ClipboardPaste, String>)>,
+    open_tx: &mpsc::UnboundedSender<Result<OpenLinkOutcome, String>>,
 ) -> bool {
     match cmd {
         HubCommand::Quit => return true,
@@ -485,6 +489,32 @@ async fn execute_hub_command(
                 app.view.record_clipboard_copy(&text, now_ms());
             }
         }
+        HubCommand::OpenLink {
+            target,
+            cwd,
+            is_remote,
+        } => {
+            if is_remote && matches!(target, agy_tui::markdown::LinkTarget::File { .. }) {
+                let cwd_str = cwd
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let copy_text =
+                    format_link_copy_text(&target, &cwd_str, app.view.home_dir.as_deref());
+                let mut stdout = io::stdout();
+                if let Err(err) = write_osc52_to(&mut stdout, &copy_text) {
+                    set_error(app, err);
+                } else {
+                    app.view
+                        .set_status_banner("Remote session — copied host path", now_ms());
+                }
+            } else {
+                let tx = open_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(open_link_detached(&target, cwd.as_deref()));
+                });
+            }
+        }
         HubCommand::ReadClipboard {
             cwd,
             into_btw,
@@ -665,6 +695,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let (clip_tx, mut clip_rx) =
         mpsc::unbounded_channel::<(bool, bool, Result<ClipboardPaste, String>)>();
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Result<OpenLinkOutcome, String>>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let (mut theme, follow_disk_theme) = ThemeStyles::load_initial_live(guard.caps.terminal_palette);
@@ -709,6 +740,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some((into_btw, media_only, res)) = clip_rx.recv() => {
                 app.apply_clipboard_result(into_btw, media_only, res);
             }
+            Some(res) = open_rx.recv() => {
+                match res {
+                    Ok(OpenLinkOutcome::Opened(msg)) => {
+                        app.view.set_status_banner(msg, now_ms());
+                    }
+                    Ok(OpenLinkOutcome::HeadlessCopyFallback { copy_text, notice }) => {
+                        let mut stdout = io::stdout();
+                        if let Err(err) = write_osc52_to(&mut stdout, &copy_text) {
+                            set_error(&mut app, err);
+                        } else {
+                            app.view.set_status_banner(notice, now_ms());
+                        }
+                    }
+                    Err(err) => set_error(&mut app, err),
+                }
+            }
             Some(ev) = term_rx.recv() => {
                 match ev {
                     Event::Key(key)
@@ -719,7 +766,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let cmds = app.handle_key(key, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
                                 return Ok(());
                             }
                         }
@@ -730,7 +777,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Event::Mouse(mouse) => {
                         let cmds = app.handle_mouse_at(mouse, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
                                 return Ok(());
                             }
                         }
@@ -797,7 +844,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.replica.cancel_hydration_if(id);
                         continue;
                     }
-                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
+                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
                         return Ok(());
                     }
                 }

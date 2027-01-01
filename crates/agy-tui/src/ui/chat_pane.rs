@@ -11,19 +11,21 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::spinner_frame;
 use crate::commands::autocomplete_composer_slash_commands;
 use crate::markdown::{
-    FormattedBlock, extract_thought_summary, format_markdown_blocks,
-    format_markdown_blocks_with_prefix, pad_line_full_width, strip_ansi_clean, tool_call_glyph,
-    wrap_inline_markdown,
+    FormattedBlock, LineLinkSpan, LinkTarget, MarkdownLinkCtx, extract_thought_summary,
+    format_markdown_blocks_with_ctx, format_markdown_blocks_with_prefix_and_ctx,
+    pad_line_full_width, parse_line_range_suffix, strip_ansi_clean, tool_call_glyph,
+    wrap_inline_markdown_with_links,
 };
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
-use crate::state::view::{ChatTurnSpan, ClientViewState, FocusPane, UiHitMap};
+use crate::state::view::{ChatTurnSpan, ClientViewState, FocusPane, LinkHitbox, PaneId, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::ui::margin_dock::render_pinned_quota_hud;
 use crate::queries::catalog::session_supports_reasoning;
 use crate::queries::sessions::{
     active_messages, active_summary, is_active_cwd_home, is_detail_open, shortcuts_visible,
 };
+use crate::queries::used::unique_used_files_by_basename;
 use crate::ui::{
     inner_h_margin, line_plain_text, notification_fade_and_ratio,
     render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
@@ -40,6 +42,7 @@ struct RenderedTranscriptRow {
     copy_width: u16,
     copy_block_id: String,
     details_toggle: Option<(String, bool)>,
+    links: Vec<LineLinkSpan>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,7 +56,7 @@ fn push_chat_formatted_block(
     th: &ThemeStyles,
 ) {
     match blk {
-        FormattedBlock::Line(line, plain) => {
+        FormattedBlock::Line { line, plain, links } => {
             rows.push(RenderedTranscriptRow {
                 line,
                 plain,
@@ -62,6 +65,7 @@ fn push_chat_formatted_block(
                 copy_width: 0,
                 copy_block_id: String::new(),
                 details_toggle: None,
+                links,
             });
         }
         FormattedBlock::CodeHeader {
@@ -94,6 +98,7 @@ fn push_chat_formatted_block(
                 copy_width,
                 copy_block_id: block_id,
                 details_toggle: None,
+                links: Vec::new(),
             });
         }
     }
@@ -338,6 +343,74 @@ fn short_target_basename(compact_target: &str) -> String {
     trunc_to_width(label, 24)
 }
 
+fn is_file_tool_call(tc: &ToolCallView) -> bool {
+    let k = tc.kind.to_ascii_lowercase();
+    if k.contains("search")
+        || k.contains("grep")
+        || k.contains("find")
+        || k.contains("glob")
+        || k.contains("fetch")
+        || k.contains("web")
+        || k.contains("browse")
+        || k.contains("subagent")
+        || k == "mcp"
+        || matches!(
+            tc.verb_done.as_str(),
+            "Searched" | "Fetched" | "Delegated" | "Used" | "Ran" | "Thought" | "Switched"
+        )
+    {
+        return false;
+    }
+    k.contains("read")
+        || k.contains("view")
+        || k.contains("edit")
+        || k.contains("write")
+        || k.contains("patch")
+        || k.contains("delete")
+        || k.contains("remove")
+        || k.contains("move")
+        || k.contains("rename")
+        || matches!(
+            tc.verb_done.as_str(),
+            "Read" | "Analyzed" | "Edited" | "Deleted" | "Moved"
+        )
+}
+
+fn tool_call_link_target(tc: &ToolCallView) -> Option<LinkTarget> {
+    if !is_file_tool_call(tc) {
+        return None;
+    }
+    let cleaned = strip_ansi_clean(&tc.target);
+    let trimmed = cleaned.trim();
+    let stripped = trimmed.strip_prefix("File ").unwrap_or(trimmed).trim();
+    if stripped.is_empty() || stripped.contains("://") {
+        return None;
+    }
+    let (path_part, inline_start, inline_end) = parse_line_range_suffix(stripped);
+    if path_part.is_empty() {
+        return None;
+    }
+    let (line_start, line_end) = if let Some(ref lr) = tc.line_range {
+        let lr_clean = lr.trim().trim_start_matches('#');
+        let synth_hash = format!("x#{lr_clean}");
+        let (_, ls, le) = parse_line_range_suffix(&synth_hash);
+        if ls.is_some() {
+            (ls, le)
+        } else {
+            let synth_colon = format!("x:{lr_clean}");
+            let (_, ls2, le2) = parse_line_range_suffix(&synth_colon);
+            (ls2.or(inline_start), le2.or(inline_end))
+        }
+    } else {
+        (inline_start, inline_end)
+    };
+    Some(LinkTarget::File {
+        raw_path: path_part.to_string(),
+        line_start,
+        line_end,
+    })
+}
+
 fn format_line_range_suffix(line_range: Option<&str>) -> String {
     line_range
         .map(|r| r.trim().trim_start_matches('#'))
@@ -434,6 +507,7 @@ fn append_nested_output_rows(
             copy_width: 0,
             copy_block_id: String::new(),
             details_toggle: None,
+            links: Vec::new(),
         });
     }
     if all_lns.len() > opts.max_lines {
@@ -451,6 +525,7 @@ fn append_nested_output_rows(
             copy_width: 0,
             copy_block_id: String::new(),
             details_toggle: None,
+            links: Vec::new(),
         });
     }
 }
@@ -468,6 +543,7 @@ struct ToolHeaderRow<'a> {
     removed: u32,
     toggle_suffix: Option<&'a str>,
     details_toggle: Option<(String, bool)>,
+    target_link: Option<LinkTarget>,
 }
 
 fn push_tool_header_row(
@@ -517,12 +593,34 @@ fn push_tool_header_row(
         Span::styled(format!("{} ", hdr.glyph), hdr.glyph_style),
         Span::styled(hdr.verb.to_string(), hdr.verb_style),
     ];
+    let mut target_link_start = 0u16;
+    let mut target_link_width = 0u16;
     if !shown_target.is_empty() {
+        let col = spans
+            .iter()
+            .map(|s| s.content.as_ref().width())
+            .sum::<usize>()
+            + 1;
+        target_link_start = col as u16;
+        target_link_width = shown_target.width() as u16;
         spans.push(Span::styled(format!(" {shown_target}"), hdr.target_style));
     }
     if !hdr.lr_suffix.is_empty() && (!shown_target.is_empty() || hdr.target_text.is_empty()) {
+        if target_link_width > 0 {
+            target_link_width = target_link_width.saturating_add(hdr.lr_suffix.width() as u16);
+        }
         spans.push(Span::styled(hdr.lr_suffix.to_string(), hdr.target_style));
     }
+    let can_open = hdr.details_toggle.is_none();
+    let links = match hdr.target_link {
+        Some(target) if target_link_width > 0 => vec![LineLinkSpan {
+            col_start: target_link_start,
+            col_width: target_link_width,
+            target,
+            can_open,
+        }],
+        _ => Vec::new(),
+    };
     if !shown_preview.is_empty() {
         spans.push(Span::styled(shown_preview, th.faint_style()));
     }
@@ -555,6 +653,7 @@ fn push_tool_header_row(
         copy_width: 0,
         copy_block_id: String::new(),
         details_toggle: hdr.details_toggle,
+        links,
     });
 }
 
@@ -686,6 +785,7 @@ fn render_tool_rows(
                             removed: tc.removed,
                             toggle_suffix: Some(sfx),
                             details_toggle: Some((tkey, default_open)),
+                            target_link: tool_call_link_target(tc),
                         },
                         th,
                     );
@@ -725,6 +825,7 @@ fn render_tool_rows(
                             removed: tc.removed,
                             toggle_suffix: None,
                             details_toggle: None,
+                            target_link: tool_call_link_target(tc),
                         },
                         th,
                     );
@@ -845,6 +946,7 @@ fn render_tool_rows(
                         removed: total_removed,
                         toggle_suffix: Some(sfx),
                         details_toggle: Some((gkey, default_open)),
+                        target_link: None,
                     },
                     th,
                 );
@@ -884,15 +986,37 @@ fn render_tool_rows(
                                 if child_running { running_verb_st } else { faint_st },
                             ),
                         ];
+                        let mut target_link_start = 0u16;
+                        let mut target_link_width = 0u16;
                         if !shown_target.is_empty() {
+                            let col = spans
+                                .iter()
+                                .map(|s| s.content.as_ref().width())
+                                .sum::<usize>()
+                                + 1;
+                            target_link_start = col as u16;
+                            target_link_width = shown_target.width() as u16;
                             spans.push(Span::styled(
                                 format!(" {shown_target}"),
                                 if child_running { running_target_st } else { dim_muted_st },
                             ));
                         }
                         if !child_lr.is_empty() {
+                            if target_link_width > 0 {
+                                target_link_width =
+                                    target_link_width.saturating_add(child_lr.width() as u16);
+                            }
                             spans.push(Span::styled(child_lr, dim_muted_st));
                         }
+                        let links = match tool_call_link_target(tc) {
+                            Some(target) if target_link_width > 0 => vec![LineLinkSpan {
+                                col_start: target_link_start,
+                                col_width: target_link_width,
+                                target,
+                                can_open: true,
+                            }],
+                            _ => Vec::new(),
+                        };
                         if !child_add.is_empty() {
                             spans.push(Span::styled(
                                 child_add,
@@ -919,6 +1043,7 @@ fn render_tool_rows(
                             copy_width: 0,
                             copy_block_id: String::new(),
                             details_toggle: None,
+                            links,
                         });
                         if matches!(bucket, ToolGroupBucket::Edit | ToolGroupBucket::Command)
                             && let Some(out_txt) =
@@ -1062,6 +1187,10 @@ pub fn render_center_chat(
             SessionPhase::Working | SessionPhase::WaitingInput
         )
     });
+    let used_basenames = unique_used_files_by_basename(replica, view);
+    let link_ctx = MarkdownLinkCtx {
+        unique_used_by_basename: Some(&used_basenames),
+    };
     let mut rows: Vec<RenderedTranscriptRow> = Vec::new();
     let mut turn_starts: Vec<(String, usize)> = Vec::new();
     let mut last_detail: Option<(String, bool)> = None;
@@ -1085,6 +1214,7 @@ pub fn render_center_chat(
             copy_width: 0,
             copy_block_id: String::new(),
             details_toggle: None,
+            links: Vec::new(),
         });
     } else if msgs.is_empty() && is_active_cwd_home(replica, view) {
         let hint = if show_keys {
@@ -1101,6 +1231,7 @@ pub fn render_center_chat(
             copy_width: 0,
             copy_block_id: String::new(),
             details_toggle: None,
+            links: Vec::new(),
         });
     } else if let Some(draft) = view.draft() {
         let folder = agy_protocol::wire::format_display_path(
@@ -1121,6 +1252,7 @@ pub fn render_center_chat(
             copy_width: 0,
             copy_block_id: String::new(),
             details_toggle: None,
+            links: Vec::new(),
         });
     }
 
@@ -1142,6 +1274,7 @@ pub fn render_center_chat(
                 copy_width: 0,
                 copy_block_id: String::new(),
                 details_toggle: None,
+                links: Vec::new(),
             });
         }
 
@@ -1150,6 +1283,7 @@ pub fn render_center_chat(
             let bar_st = th.user_bar_style(active_mode, m.is_recovered);
             let card_st = th.user_msg_style();
             let h_pad = if t_w < 30 { " " } else { "  " };
+            let prefix_cols = (1 + h_pad.len()) as u16;
             let body_w = t_w.saturating_sub(1 + h_pad.len() + 1).max(4);
             if user_pad_y > 0 {
                 let (ln, pl) = pad_line_full_width(
@@ -1167,6 +1301,7 @@ pub fn render_center_chat(
                     copy_width: 0,
                     copy_block_id: String::new(),
                     details_toggle: None,
+                    links: Vec::new(),
                 });
             }
             let cleaned_user = strip_ansi_clean(&m.text);
@@ -1176,7 +1311,12 @@ pub fn render_center_chat(
                 cleaned_user.lines().collect()
             };
             for raw_ln in raw_lines {
-                for wrapped_spans in wrap_inline_markdown(raw_ln, body_w, card_st, th) {
+                for (wrapped_spans, mut wrapped_links) in
+                    wrap_inline_markdown_with_links(raw_ln, body_w, card_st, th, &link_ctx)
+                {
+                    for lk in &mut wrapped_links {
+                        lk.col_start = lk.col_start.saturating_add(prefix_cols);
+                    }
                     let mut sp = vec![Span::styled("┃", bar_st), Span::styled(h_pad, card_st)];
                     sp.extend(wrapped_spans);
                     let (ln, pl) =
@@ -1189,6 +1329,7 @@ pub fn render_center_chat(
                         copy_width: 0,
                         copy_block_id: String::new(),
                         details_toggle: None,
+                        links: wrapped_links,
                     });
                 }
             }
@@ -1208,6 +1349,7 @@ pub fn render_center_chat(
                     copy_width: 0,
                     copy_block_id: String::new(),
                     details_toggle: None,
+                    links: Vec::new(),
                 });
             }
             continue;
@@ -1243,6 +1385,7 @@ pub fn render_center_chat(
                 copy_width: 0,
                 copy_block_id: String::new(),
                 details_toggle: Some((key, is_thinking_live)),
+                links: Vec::new(),
             });
             if expanded {
                 let body_st = th.muted_style().add_modifier(Modifier::ITALIC);
@@ -1250,12 +1393,13 @@ pub fn render_center_chat(
                     Span::styled(gutter.to_string(), th.canvas_style()),
                     Span::styled("┃ ", th.quote_bar_style()),
                 ];
-                for blk in format_markdown_blocks_with_prefix(
+                for blk in format_markdown_blocks_with_prefix_and_ctx(
                     thought,
                     &thought_prefix,
                     t_w,
                     Some(body_st),
                     th,
+                    &link_ctx,
                 ) {
                     push_chat_formatted_block(
                         &mut rows,
@@ -1295,12 +1439,13 @@ pub fn render_center_chat(
                 copy_width: 0,
                 copy_block_id: String::new(),
                 details_toggle: None,
+                links: Vec::new(),
             });
         } else {
             for (seg_idx, seg) in segments.into_iter().enumerate() {
                 match seg {
                     MessageSegment::Prose(text) => {
-                        for blk in format_markdown_blocks(&text, gutter, t_w, th) {
+                        for blk in format_markdown_blocks_with_ctx(&text, gutter, t_w, th, &link_ctx) {
                             push_chat_formatted_block(
                                 &mut rows,
                                 blk,
@@ -1337,18 +1482,20 @@ pub fn render_center_chat(
                             copy_width: 0,
                             copy_block_id: String::new(),
                             details_toggle: Some((key, default_open)),
+                            links: Vec::new(),
                         });
                         if expanded {
                             let detail_prefix = [
                                 Span::styled(gutter.to_string(), th.canvas_style()),
                                 Span::styled("┃ ", th.quote_bar_style()),
                             ];
-                            for blk in format_markdown_blocks_with_prefix(
+                            for blk in format_markdown_blocks_with_prefix_and_ctx(
                                 &body,
                                 &detail_prefix,
                                 t_w,
                                 None,
                                 th,
+                                &link_ctx,
                             ) {
                                 push_chat_formatted_block(
                                     &mut rows,
@@ -1398,6 +1545,7 @@ pub fn render_center_chat(
                     copy_width: 0,
                     copy_block_id: String::new(),
                     details_toggle: None,
+                    links: Vec::new(),
                 });
             }
         }
@@ -1423,6 +1571,7 @@ pub fn render_center_chat(
                 copy_width: 0,
                 copy_block_id: String::new(),
                 details_toggle: None,
+                links: Vec::new(),
             });
         }
     }
@@ -1441,6 +1590,7 @@ pub fn render_center_chat(
     let mut copy_hitboxes = Vec::new();
     let mut copy_block_ids = Vec::new();
     let mut details_hitboxes = Vec::new();
+    let mut link_hitboxes = Vec::new();
     let mut plain_lines = Vec::with_capacity(end_line.saturating_sub(start_line));
 
     for (rel_y, row) in rows[start_line..end_line].iter().enumerate() {
@@ -1473,6 +1623,27 @@ pub fn render_center_chat(
                 def_open,
             ));
         }
+        for lk in &row.links {
+            if lk.col_width > 0 && lk.col_start < transcript_rect.width {
+                let width = lk
+                    .col_width
+                    .min(transcript_rect.width.saturating_sub(lk.col_start));
+                if width > 0 {
+                    link_hitboxes.push(LinkHitbox {
+                        rect: Rect {
+                            x: transcript_rect.x + lk.col_start,
+                            y: transcript_rect.y + rel_y as u16,
+                            width,
+                            height: 1,
+                        },
+                        pane: PaneId::CenterChat,
+                        bounds: transcript_rect,
+                        target: lk.target.clone(),
+                        can_open: lk.can_open,
+                    });
+                }
+            }
+        }
         plain_lines.push(row.plain.clone());
         slice_lines.push(row.line.clone());
     }
@@ -1484,6 +1655,7 @@ pub fn render_center_chat(
     hit_map.code_copy_hitboxes.extend(copy_hitboxes);
     hit_map.code_copy_block_ids.extend(copy_block_ids);
     hit_map.details_hitboxes.extend(details_hitboxes);
+    hit_map.link_hitboxes.extend(link_hitboxes);
     hit_map.chat_total_rows = total_lines;
     hit_map.chat_visible_rows = visible_h;
     hit_map.chat_visible_start = start_line;

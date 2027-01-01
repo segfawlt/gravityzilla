@@ -472,12 +472,14 @@ pub(super) fn render_used_modal(
         }
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
+    let footer_hint = if !matches!(cat, "shell" | "agents") {
+        "@ insert path · y copy path · o open · Esc close"
+    } else {
+        "@ insert path · y copy path · Esc close"
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "@ insert path · y copy path · Esc close",
-            th.modal_muted_style(),
-        )))
-        .style(th.modal_style()),
+        Paragraph::new(Line::from(Span::styled(footer_hint, th.modal_muted_style())))
+            .style(th.modal_style()),
         chunks[1],
     );
 }

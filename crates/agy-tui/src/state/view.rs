@@ -406,6 +406,24 @@ fn generate_client_id() -> String {
     format!("tui-{pid}-{seq}-{ts_ns}")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkHitbox {
+    pub rect: Rect,
+    pub pane: PaneId,
+    pub bounds: Rect,
+    pub target: crate::markdown::LinkTarget,
+    pub can_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoveredLink {
+    pub rect: Rect,
+    pub pane: PaneId,
+    pub bounds: Rect,
+    pub target: crate::markdown::LinkTarget,
+    pub can_open: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UiHitMap {
     pub frame_width: u16,
@@ -418,6 +436,7 @@ pub struct UiHitMap {
     pub pane_visible_start: [usize; 3],
     pub code_copy_hitboxes: Vec<(Rect, String)>,
     pub code_copy_block_ids: Vec<String>,
+    pub link_hitboxes: Vec<LinkHitbox>,
     pub scroll_pill_rect: Option<Rect>,
     pub usage_hud_rect: Option<Rect>,
     pub usage_modal_rect: Option<Rect>,
@@ -709,6 +728,9 @@ pub struct ClientViewState {
     pub pending_copy_anchor: Option<(u16, u16, Rect)>,
     pub copied_code_block: Option<(String, u64)>,
     pub pending_copied_code_block: Option<String>,
+    pub hovered_link: Option<HoveredLink>,
+    pub pending_link_click: Option<LinkHitbox>,
+    pub last_mouse_pos: Option<(u16, u16)>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
     pub is_remote: bool,
@@ -789,6 +811,9 @@ impl ClientViewState {
             pending_copy_anchor: None,
             copied_code_block: None,
             pending_copied_code_block: None,
+            hovered_link: None,
+            pending_link_click: None,
+            last_mouse_pos: None,
             default_cwd,
             home_dir,
             is_remote: false,
@@ -1044,6 +1069,8 @@ impl ClientViewState {
         self.divider_width_dirty = false;
         self.last_divider_click = None;
         self.drag_selection.active = false;
+        self.hovered_link = None;
+        self.pending_link_click = None;
     }
 
     pub fn apply_incoming_ui_config(&mut self, mut incoming: PiAgyConfig) {
@@ -1142,6 +1169,8 @@ impl ClientViewState {
         self.right_dock_mode = RightDockMode::Margin;
         self.viewed_chat = ViewedChat::Draft(draft);
         self.switcher.active_session_id = None;
+        self.hovered_link = None;
+        self.pending_link_click = None;
     }
 
     pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {
@@ -1185,6 +1214,8 @@ impl ClientViewState {
             None => ViewedChat::None,
         };
         self.switcher.active_session_id = next_id.map(|id| id.0.clone());
+        self.hovered_link = None;
+        self.pending_link_click = None;
     }
 
     pub fn remove_session_drafts(&mut self, session_id: &SessionId) {
