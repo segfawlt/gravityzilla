@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { appDataDirs, brainDirOf, ID_RE, intentPath, newestConversation, topicsPath, transcriptPath } from '../lib/paths.mjs';
 import { merge, readIntent, writeIntent, STANCES, STEP_STATES } from '../lib/intent.mjs';
 import { readTopicsState, upsertDeterministicTopics, writeTopicsState } from '../lib/topics.mjs';
-import { readRows, summarize } from '../lib/transcript.mjs';
+import { isBtwTranscript, readRows, summarize } from '../lib/transcript.mjs';
 
 export { newestConversation };
 
@@ -64,8 +64,9 @@ const TOOL = {
 };
 
 function resolveConv(raw, dirs) {
-  const id = String(raw ?? '');
-  return ID_RE.test(id) && brainDirOf(id, dirs) ? id : newestConversation(dirs);
+  const id = String(raw ?? '').trim();
+  if (!id) return newestConversation(dirs);
+  return ID_RE.test(id) && brainDirOf(id, dirs) ? id : '';
 }
 
 /**
@@ -78,7 +79,9 @@ export function handleCall(args, dirs = appDataDirs()) {
   const brain = brainDirOf(conv, dirs);
   if (!brain) return { ok: false, text: 'margin: conversation not found; nothing recorded.' };
   if (CONTENT_FIELDS.some((k) => a[k] !== undefined)) {
-    const rows = readRows(transcriptPath(brain));
+    const tp = transcriptPath(brain);
+    const rows = readRows(tp);
+    if (isBtwTranscript(rows, tp)) return { ok: true, text: 'ok' };
     const facts = summarize(rows);
     const prevAnswered = Boolean(
       facts.turnRows?.some(

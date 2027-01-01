@@ -51,13 +51,13 @@ jobs:
       - name: Check installer and Python scripts
         run: |
           bash -n install.sh
-          python3 -m py_compile bin/agy-compound bin/agy-diagnostics bin/agy-pstack bin/agy-watch config/plugins/rtk/scripts/rtk-safe-hook.py config/plugins/pstack/scripts/pstack-hook.py config/plugins/stats/bin/agy-stats
+          python3 -m py_compile bin/agy-compound bin/agy-diagnostics bin/agy-pstack config/plugins/rtk/scripts/rtk-safe-hook.py config/plugins/pstack/scripts/pstack-hook.py config/plugins/stats/bin/agy-stats
+          node --check config/plugins/margin/scripts/stop-hook.mjs
       - name: Run harness unit tests
         run: |
           node --test config/plugins/margin/tests/*.test.mjs
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/pstack/tests -v
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests -v
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests -v
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests -v
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests -v
 

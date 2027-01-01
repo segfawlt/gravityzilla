@@ -260,7 +260,7 @@ export function runEphemeralAgyPrompt({
         encoding: 'utf8',
         timeout: (timeoutSec + 10) * 1000,
         windowsHide: true,
-        env: { ...process.env, AGY_HOOK_INTERNAL: '1', WSL_INTEROP: '1' },
+        env: { ...process.env, AGY_HOOK_INTERNAL: '1' },
       },
     );
     const trimmed = String(stdout ?? '').trim();

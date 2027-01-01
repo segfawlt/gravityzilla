@@ -34,6 +34,7 @@ import {
 } from '../lib/topics.mjs';
 import { bashPaths, computeContext, extractNativeSteps, resolveTurnSteps, stripUserText, summarize } from '../lib/transcript.mjs';
 import { handleCall } from '../mcp/server.mjs';
+import { handleStopPayload } from '../scripts/stop-hook.mjs';
 import { checkpoint, CONV, generic, makeBrain, planner, user } from './fixtures.mjs';
 
 process.env.AGY_MARGIN_NO_TOPICS_WORKER = '1';
@@ -252,15 +253,139 @@ test('bashPaths parses read-only shell paths with relative cwd and ~/ expansion'
   );
 });
 
-test('MCP call with a bad id falls back to the newest conversation, and a missing one records nothing', () => {
+test('MCP call rejects non-empty unknown or bad id without clobbering sibling, and missing dir records nothing', () => {
   const home = mkdtempSync(join(tmpdir(), 'margin-'));
   const { brain, dirs } = makeBrain(home, [user(0, 'x', T0)]);
   assert.equal(newestConversation(dirs), CONV);
-  assert.equal(handleCall({ conversation_id: '../../x', wants: 'hi' }, dirs).ok, true);
-  assert.ok(existsSync(intentPath(brain)));
+  assert.equal(handleCall({ conversation_id: '../../x', wants: 'hi' }, dirs).ok, false);
+  assert.equal(handleCall({ conversation_id: 'bbbbbbbb-1111-4222-8333-444455556666', wants: 'hi' }, dirs).ok, false);
+  assert.equal(existsSync(intentPath(brain)), false);
   const empty = mkdtempSync(join(tmpdir(), 'margin-empty-'));
   assert.equal(handleCall({ conversation_id: CONV, wants: 'hi' }, [join(empty, 'x')]).ok, false);
   assert.deepEqual(readdirSync(empty), []);
+});
+
+test('margin handleCall and stop-hook skip /btw side chats and write deterministic outcome on NO_TOOL_CALL', () => {
+  const home = mkdtempSync(join(tmpdir(), 'margin-btw-stop-'));
+  const btwRows = [
+    user(0, 'You are answering a read-only /btw side question while the main session runs.', T0),
+    planner(1, [['read_file', { Path: '"/repo/a.rs"' }]], T0),
+    generic(2, T0),
+    planner(3, [], T1, 'DONE', { content: 'Answer.' }),
+  ];
+  const { brain: btwBrain, dirs: btwDirs } = makeBrain(home, btwRows, '11111111-1111-4222-8333-444455556666');
+
+  const workRows = [
+    user(0, 'Fix auth check', T0),
+    planner(1, [['edit_file', { Path: '"/repo/auth.rs"' }]], T0),
+    generic(2, T0),
+    planner(3, [['ask_question', { questions: [] }]], T0),
+    generic(4, T0),
+    planner(5, [], T1, 'DONE', { content: 'Need your choice on token TTL.' }),
+  ];
+  const { brain: workBrain, dirs: workDirs } = makeBrain(home, workRows, '22222222-1111-4222-8333-444455556666');
+
+  const quoteRows = [
+    user(0, 'Fix parser quoting "read-only /btw side question" accurately', T0),
+    planner(1, [['edit_file', { Path: '"/repo/parser.rs"' }]], T0),
+    generic(2, T0),
+    planner(3, [], T1, 'DONE', { content: 'Fixed quoting.' }),
+  ];
+  const { brain: quoteBrain } = makeBrain(home, quoteRows, '33333333-1111-4222-8333-444455556666');
+
+  const outsideRoot = mkdtempSync(join(tmpdir(), 'margin-outside-'));
+  const outsideBrain = join(outsideRoot, '44444444-1111-4222-8333-444455556666');
+  mkdirSync(join(outsideBrain, '.system_generated', 'logs'), { recursive: true });
+  writeFileSync(join(outsideBrain, '.system_generated', 'logs', 'transcript.jsonl'), workRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  const prevNoWorker = process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  const prevNoTopics = process.env.AGY_MARGIN_NO_TOPICS_WORKER;
+  const prevLlm = process.env.AGY_MARGIN_LLM_WORKERS;
+  delete process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  delete process.env.AGY_MARGIN_NO_TOPICS_WORKER;
+  delete process.env.AGY_MARGIN_LLM_WORKERS;
+  try {
+    assert.equal(
+      handleCall({ conversation_id: '11111111-1111-4222-8333-444455556666', wants: 'btw query', take: { stance: 'fine', label: 'clear' } }, btwDirs).ok,
+      true,
+    );
+    assert.equal(existsSync(intentPath(btwBrain)), false);
+    assert.equal(existsSync(topicsPath(btwBrain)), false);
+
+    assert.deepEqual(
+      handleStopPayload({
+        conversationId: '11111111-1111-4222-8333-444455556666',
+        transcriptPath: join(btwBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      }, btwDirs),
+      { decision: 'stop' },
+    );
+    assert.equal(existsSync(outcomePath(btwBrain)), false);
+
+    // Non-NO_TOOL_CALL (e.g. exit_plan_mode TERMINAL_STEP_TYPE) and subagents skip outcome write.
+    assert.deepEqual(
+      handleStopPayload({
+        conversationId: '22222222-1111-4222-8333-444455556666',
+        transcriptPath: join(workBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'TERMINAL_STEP_TYPE',
+        fullyIdle: true,
+      }, workDirs),
+      { decision: 'stop' },
+    );
+    assert.deepEqual(
+      handleStopPayload({
+        conversationId: '22222222-1111-4222-8333-444455556666',
+        transcriptPath: join(workBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        isSubagent: true,
+      }, workDirs),
+      { decision: 'stop' },
+    );
+    assert.equal(existsSync(outcomePath(workBrain)), false);
+
+    // Normal prompt quoting the /btw phrase is NOT skipped; outside brain dir IS rejected.
+    assert.equal(
+      handleStopPayload({
+        conversationId: '33333333-1111-4222-8333-444455556666',
+        transcriptPath: join(quoteBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+        lastUserInput: 'Fix parser quoting "read-only /btw side question" accurately',
+      }, workDirs).decision,
+      'stop',
+    );
+    assert.equal(existsSync(outcomePath(quoteBrain)), true);
+    assert.equal(
+      handleStopPayload({
+        conversationId: '44444444-1111-4222-8333-444455556666',
+        transcriptPath: join(outsideBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      }, workDirs).decision,
+      'stop',
+    );
+    assert.equal(existsSync(outcomePath(outsideBrain)), false);
+
+    assert.deepEqual(
+      handleStopPayload({
+        conversationId: '22222222-1111-4222-8333-444455556666',
+        transcriptPath: join(workBrain, '.system_generated', 'logs', 'transcript.jsonl'),
+        terminationReason: 'NO_TOOL_CALL',
+        fullyIdle: true,
+      }, workDirs),
+      { decision: 'stop' },
+    );
+    const outcome = JSON.parse(readFileSync(outcomePath(workBrain), 'utf8'));
+    assert.equal(outcome.running, false);
+    assert.equal(outcome.kind, 'needs_input');
+    assert.equal(outcome.hasFollowUpPause, true);
+  } finally {
+    if (prevNoWorker !== undefined) process.env.AGY_MARGIN_NO_OUTCOME_WORKER = prevNoWorker;
+    if (prevNoTopics !== undefined) process.env.AGY_MARGIN_NO_TOPICS_WORKER = prevNoTopics;
+    if (prevLlm !== undefined) process.env.AGY_MARGIN_LLM_WORKERS = prevLlm;
+  }
 });
 
 test('an empty call is a no-op without writing intent', () => {

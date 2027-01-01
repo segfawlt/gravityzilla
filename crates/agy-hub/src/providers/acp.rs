@@ -173,6 +173,14 @@ pub fn is_allowed_worker_env_key(key: &str) -> bool {
             | "RUSTUP_HOME"
             | "PNPM_HOME"
             | "BUN_INSTALL"
+            | "AGY_DIAGNOSTICS_HOME"
+            | "AGY_COMPOUND_HOME"
+            | "AGY_PSTACK_HOME"
+            | "AGY_MARGIN_NO_TOPICS_WORKER"
+            | "AGY_MARGIN_NO_OUTCOME_WORKER"
+            | "AGY_MARGIN_LLM_WORKERS"
+            | "AGY_MARGIN_TOPICS_MODEL"
+            | "AGY_MARGIN_OUTCOME_MODEL"
             | "GOPATH"
             | "VIRTUAL_ENV"
             | "NVM_DIR"
@@ -511,6 +519,14 @@ mod tests {
         assert!(is_allowed_worker_env_key("NODE_EXTRA_CA_CERTS"));
         assert!(is_allowed_worker_env_key("MISE_SHELL"));
         assert!(is_allowed_worker_env_key("RTK_BIN"));
+        assert!(is_allowed_worker_env_key("AGY_DIAGNOSTICS_HOME"));
+        assert!(is_allowed_worker_env_key("AGY_COMPOUND_HOME"));
+        assert!(is_allowed_worker_env_key("AGY_PSTACK_HOME"));
+        assert!(is_allowed_worker_env_key("AGY_MARGIN_NO_TOPICS_WORKER"));
+        assert!(is_allowed_worker_env_key("AGY_MARGIN_NO_OUTCOME_WORKER"));
+        assert!(is_allowed_worker_env_key("AGY_MARGIN_LLM_WORKERS"));
+        assert!(is_allowed_worker_env_key("AGY_MARGIN_TOPICS_MODEL"));
+        assert!(is_allowed_worker_env_key("AGY_MARGIN_OUTCOME_MODEL"));
 
         assert!(!is_allowed_worker_env_key("AGY_HUB_SOCK"));
         assert!(!is_allowed_worker_env_key("AGY_HUB_URL"));

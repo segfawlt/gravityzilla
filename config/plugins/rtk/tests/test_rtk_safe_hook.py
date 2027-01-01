@@ -261,6 +261,42 @@ class RtkSafeHookBranchGuardTests(unittest.TestCase):
                 self._git(self.wt, "restore", "--staged", secret_name)
                 (self.wt / secret_name).unlink()
 
+    def test_credentials_combined_shell_flags_and_deny_precedence(self) -> None:
+        # Credential data files are blocked while source code files with "credentials" remain allowed.
+        for cred_bad in (
+            "credentials.json",
+            "google-credentials.yaml",
+            "credentials.env",
+            "credentials.json.bak",
+            ".credentials",
+            "aws_credentials",
+            ".git-credentials",
+            "credentials",
+        ):
+            with self.subTest(cred_bad=cred_bad):
+                res = self._run_hook(f"git add {cred_bad}", self.wt)
+                self.assertEqual(res.get("decision"), "deny")
+        for cred_ok in ("src/credentials.rs", "credentials.json.example", "auth/credentials.ts"):
+            with self.subTest(cred_ok=cred_ok):
+                self.assertEqual(self._run_hook(f"git add {cred_ok}", self.wt).get("decision"), "allow")
+
+        # Combined and split short flags containing `c` recurse into shell evaluation.
+        for shell_cmd in (
+            'bash -lc "git worktree add /tmp/outside-wt"',
+            'bash -cl "git worktree add /tmp/outside-wt"',
+            'sh -ec "git worktree add /tmp/outside-wt"',
+            'sh -ce "git worktree add /tmp/outside-wt"',
+            'bash -c -l "git worktree add /tmp/outside-wt"',
+            'bash +o pipefail -c "git worktree add /tmp/outside-wt"',
+            'bash -c +e "git worktree add /tmp/outside-wt"',
+        ):
+            with self.subTest(shell_cmd=shell_cmd):
+                self.assertEqual(self._run_hook(shell_cmd, self.wt).get("decision"), "deny")
+
+        # `deny` takes precedence over an earlier `ask` subshell.
+        ask_then_deny = 'echo "$(psql -c \'DROP TABLE users;\')" && git worktree add /tmp/outside-wt3'
+        self.assertEqual(self._run_hook(ask_then_deny, self.wt).get("decision"), "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

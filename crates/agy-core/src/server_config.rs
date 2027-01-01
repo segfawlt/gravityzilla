@@ -18,20 +18,37 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn resolve_pi_agy_config_path() -> PathBuf {
-    if let Some(dir) = non_empty_env_path("PI_CODING_AGENT_DIR") {
+pub fn resolve_pi_agy_config_path_from(
+    pi_coding_agent_dir: Option<&Path>,
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = pi_coding_agent_dir.filter(|p| !p.as_os_str().is_empty()) {
         return dir.join("pi-agy.json");
     }
-    let home = non_empty_env_path("HOME").unwrap_or_else(|| PathBuf::from("/tmp"));
     let primary = home.join(".pi/agent/pi-agy.json");
     if primary.is_file() {
         return primary;
     }
-    let fallback = fallback_pi_agy_config_path();
+    let xdg_config = xdg_config_home
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    let fallback = xdg_config.join("agy/pi-agy.json");
     if fallback.is_file() {
         return fallback;
     }
-    primary
+    if home.join(".pi/agent").is_dir() {
+        return primary;
+    }
+    fallback
+}
+
+pub fn resolve_pi_agy_config_path() -> PathBuf {
+    let pi_dir = non_empty_env_path("PI_CODING_AGENT_DIR");
+    let home = non_empty_env_path("HOME").unwrap_or_else(|| PathBuf::from("/tmp"));
+    let xdg_config = non_empty_env_path("XDG_CONFIG_HOME");
+    resolve_pi_agy_config_path_from(pi_dir.as_deref(), &home, xdg_config.as_deref())
 }
 
 pub fn fallback_pi_agy_config_path() -> PathBuf {
@@ -675,6 +692,55 @@ mod tests {
         blank.normalize();
         assert_eq!(blank.keymaps.open_folder, "alt+o");
         assert_eq!(blank.keymaps.gw_action_bar, "alt+g");
+    }
+
+    #[test]
+    fn resolve_pi_agy_config_path_prefers_existing_else_xdg_when_pi_absent() {
+        let dir = std::env::temp_dir().join(format!("agy-cfg-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let xdg = dir.join("xdg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+
+        // Neither exists and no ~/.pi/agent/ dir -> defaults to XDG ~/.config/agy/pi-agy.json.
+        assert_eq!(
+            resolve_pi_agy_config_path_from(None, &home, Some(&xdg)),
+            xdg.join("agy/pi-agy.json")
+        );
+
+        // With ~/.pi/agent/ directory present -> preserves legacy primary path.
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        assert_eq!(
+            resolve_pi_agy_config_path_from(None, &home, Some(&xdg)),
+            home.join(".pi/agent/pi-agy.json")
+        );
+
+        // Existing XDG fallback wins when primary file does not exist.
+        let xdg_file = xdg.join("agy/pi-agy.json");
+        fs::create_dir_all(xdg_file.parent().unwrap()).unwrap();
+        fs::write(&xdg_file, "{}").unwrap();
+        assert_eq!(
+            resolve_pi_agy_config_path_from(None, &home, Some(&xdg)),
+            xdg_file
+        );
+
+        // Existing primary file wins over XDG fallback.
+        let primary = home.join(".pi/agent/pi-agy.json");
+        fs::write(&primary, "{}").unwrap();
+        assert_eq!(
+            resolve_pi_agy_config_path_from(None, &home, Some(&xdg)),
+            primary
+        );
+
+        // Explicit PI_CODING_AGENT_DIR always wins.
+        let custom = dir.join("custom");
+        assert_eq!(
+            resolve_pi_agy_config_path_from(Some(&custom), &home, Some(&xdg)),
+            custom.join("pi-agy.json")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

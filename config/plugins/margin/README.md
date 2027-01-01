@@ -12,8 +12,8 @@ Headless producer plugin for Antigravity CLI/ACP (`agy acp` / Pi Margin Overview
 | `lib/intent.mjs` | Strict `readTake`, 1-based `applyNow` (tolerating `now: 0` with `steps`), and `{ prevAnswered }` merge state persisted to `intent.json`. |
 | `lib/transcript.mjs` | Deterministic `transcript.jsonl` reader (`summarize`, `extractNativeSteps`, `resolveTurnSteps`, `computeContext`, `bashPaths`). |
 | `lib/agy-worker.mjs` | Shared ephemeral `agy --mode plan` prompt runner with cross-product SQLite/brain cleanup. |
-| `lib/topics.mjs` & `lib/topics-worker.mjs` | Prompt-only `Session` / `Topic` / instant `Ask` prompt templates (`OVERVIEW_ASK`, `LATEST_ASK`), incremental/merge state updates, and detached worker triggered by `agy-watch`. |
-| `lib/outcome.mjs` & `lib/outcome-worker.mjs` | Deterministic `Result` extraction (`extractTurnExecution`, `buildHeuristicOutcome`, `mergeOutcome` guardrails) plus detached Flash worker triggered on `Stop` by `agy-watch`. |
+| `lib/topics.mjs` & `lib/topics-worker.mjs` | Prompt-only `Session` / `Topic` / instant `Ask` prompt templates (`OVERVIEW_ASK`, `LATEST_ASK`), incremental/merge state updates, and optional detached worker. |
+| `lib/outcome.mjs`, `lib/outcome-worker.mjs` & `scripts/stop-hook.mjs` | Deterministic `Result` extraction (`extractTurnExecution`, `buildHeuristicOutcome`, `mergeOutcome` guardrails) invoked synchronously on `Stop` by `hooks.json` (`scripts/stop-hook.mjs`), or detached when `AGY_MARGIN_LLM_WORKERS=1`. |
 
 ## Tests
 

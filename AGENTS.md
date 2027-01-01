@@ -10,7 +10,7 @@ Monorepo unifying the headless `agy` CLI/ACP harness (`config/`, `bin/`, `instal
 - **Frontend Disk Boundary:** Frontend clients (`agy-tui`, local `pi/`) must never import `config/plugins/*` code directly; communicate solely via runtime disk artifacts (`.system_generated/margin/{intent,topics,outcome,pstack}.json`, diagnostics) and `agy_protocol` DTOs.
 - **TUI Startup & Models:** In `agy-tui`, `TerminalGuard::enter()` and `app.set_kitty_enhanced(...)` must run before `crossterm::event::read()`. Non-reasoning Orchestrator models have empty `supported_efforts` and omit effort labels.
 - **Installer Safety:** Never run `./install.sh` against real `$HOME` from inside a temporary `.worktrees/<slug>` directory (symlinks would point to the worktree); verify `install.sh` against a temporary `HOME` sandbox.
-- **Learnings:** Check `docs/learnings/README.md` before touching hooks, `agy-pstack` locking, `DiskCache` fingerprinting, Margin parsing, or `agy-hub` session lifecycle.
+- **Learnings:** Check `docs/learnings/README.md` before touching hooks, `agy-pstack` locking, `DiskCache` fingerprinting, Margin parsing, or `agy-hub` session lifecycle. `compound` runs via `~/.gemini/config/plugins/compound` (`Stop` hook) and `agy-compound`.
 
 ## Verification Commands
 

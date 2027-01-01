@@ -43,6 +43,34 @@ export function categoryOf(name, args) {
   return 'other';
 }
 
+export function isBtwPrompt(content) {
+  return stripUserText(content).startsWith('You are answering a read-only /btw side question');
+}
+
+export function isBtwTranscript(rows, path = '') {
+  if (Array.isArray(rows) && rows.length > 0 && rows[0]?.step_index === 0) {
+    for (const r of rows) {
+      if (r?.type === 'USER_INPUT') return isBtwPrompt(r.content);
+    }
+    return false;
+  }
+  if (path) {
+    const head = readHeadText(path);
+    if (head) {
+      for (const r of parseRows(head)) {
+        if (r?.type === 'USER_INPUT') return isBtwPrompt(r.content);
+      }
+      return false;
+    }
+  }
+  if (Array.isArray(rows)) {
+    for (const r of rows) {
+      if (r?.type === 'USER_INPUT') return isBtwPrompt(r.content);
+    }
+  }
+  return false;
+}
+
 export function stripUserText(content) {
   let t = String(content ?? '');
   const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(t);

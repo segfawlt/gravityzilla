@@ -3816,7 +3816,7 @@ POSIX_FENCED_BLOCK = (
     '            "$HOME/.local/bin/agy-desktop-patch" "$@"\n'
     "        fi\n"
     "    else\n"
-    '        WSL_INTEROP=1 command agy "$@"\n'
+    '        command agy "$@"\n'
     "    fi\n"
     "}\n"
     f"{FENCE_END}\n"
@@ -3844,7 +3844,7 @@ FISH_WRAPPER_CODE = (
     "            return 127\n"
     "        end\n"
     "    else\n"
-    "        WSL_INTEROP=1 command agy $argv\n"
+    "        command agy $argv\n"
     "    end\n"
     "end\n"
 )

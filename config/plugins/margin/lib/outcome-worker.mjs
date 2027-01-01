@@ -51,7 +51,7 @@ function writeDeterministicOutcome(brain, oFile, facts, exec, now) {
     items: merged.items,
     evidence: merged.evidence,
     verifyState: merged.verifyState,
-    hasFollowUpPause: merged.kind === 'next_step',
+    hasFollowUpPause: Boolean(merged.hasFollowUpPause ?? (merged.kind === 'next_step' || merged.kind === 'needs_input')),
     running: false,
     failed: false,
     targetUserStep: facts.userStep,
