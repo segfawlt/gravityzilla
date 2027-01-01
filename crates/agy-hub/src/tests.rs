@@ -7231,3 +7231,151 @@ async fn manual_linked_worktree_and_legacy_meta_populate_git_summary() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn queue_action_pop_drop_clear_and_drain_race_safety() {
+    let paths = temp_paths("queue-action-safety");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (st_c, body_c) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&body_c).unwrap();
+    let sid = created.id.clone();
+
+    let att = agy_protocol::session::AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: "trace.png".into(),
+        base64_data: "AAAA".into(),
+    };
+    let seed_two = || {
+        ctx.coordinator.test_push_queued_prompt(
+            &sid,
+            AcpPromptJob {
+                message_id: "q-1".into(),
+                text: "first queued".into(),
+                attachments: Vec::new(),
+                is_compact: false,
+                ..Default::default()
+            },
+        );
+        ctx.coordinator.test_push_queued_prompt(
+            &sid,
+            AcpPromptJob {
+                message_id: "q-2".into(),
+                text: "second queued".into(),
+                attachments: vec![att.clone()],
+                is_compact: false,
+                ..Default::default()
+            },
+        );
+        let mut meta = ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&sid).unwrap();
+        entry.phase = SessionPhase::Working;
+        entry.queued_prompts = vec!["first queued".into(), "second queued".into()];
+        entry.btw_tabs[0].working = true;
+        entry.btw_tabs[0].queued_prompts = vec!["btw-1".into(), "btw-2".into()];
+    };
+    seed_two();
+
+    let post_queue = |action: &'static str| {
+        let sid_s = sid.0.clone();
+        let body = serde_json::json!({ "action": action }).to_string();
+        async move {
+            let (st, text) =
+                http_req_tcp(addr, "POST", &format!("/v1/sessions/{sid_s}/queue"), Some(&body), &[])
+                    .await;
+            assert_eq!(st, 200, "queue action {action} failed: {text}");
+            serde_json::from_str::<agy_protocol::wire::QueueActionResponse>(&text).unwrap()
+        }
+    };
+
+    let popped = post_queue("pop_last").await;
+    assert_eq!(popped.popped_text.as_deref(), Some("second queued"));
+    assert_eq!(popped.popped_attachments.len(), 1);
+    assert_eq!(popped.popped_attachments[0].filename, "trace.png");
+    assert_eq!(popped.dropped_count, 1);
+    assert_eq!(popped.session.queued_prompts.len(), 1);
+    assert_eq!(popped.session.phase, SessionPhase::Working);
+
+    let dropped = post_queue("drop_last").await;
+    assert_eq!(dropped.popped_text, None);
+    assert_eq!(dropped.dropped_count, 1);
+    assert!(dropped.session.queued_prompts.is_empty());
+    assert_eq!(dropped.session.phase, SessionPhase::Working);
+
+    // Drain-race safety: calling pop_last/drop_last on an empty queue never cancels or reverts.
+    let empty_pop = post_queue("pop_last").await;
+    assert_eq!(empty_pop.popped_text, None);
+    assert_eq!(empty_pop.dropped_count, 0);
+    assert_eq!(empty_pop.banner, "Queue is empty");
+    assert_eq!(empty_pop.session.phase, SessionPhase::Working);
+
+    let empty_drop = post_queue("drop_last").await;
+    assert_eq!(empty_drop.popped_text, None);
+    assert_eq!(empty_drop.dropped_count, 0);
+    assert_eq!(empty_drop.banner, "Queue is empty");
+    assert_eq!(empty_drop.session.phase, SessionPhase::Working);
+
+    // ClearAll clears multiple queued items while keeping the active turn working.
+    seed_two();
+    let cleared = post_queue("clear_all").await;
+    assert_eq!(cleared.dropped_count, 2);
+    assert!(cleared.session.queued_prompts.is_empty());
+    assert_eq!(cleared.session.phase, SessionPhase::Working);
+
+    // /btw queue actions never stop tab.working.
+    let post_btw = |action: &'static str| {
+        let sid_s = sid.0.clone();
+        let body = serde_json::json!({ "action": action, "tab_id": "btw-1" }).to_string();
+        async move {
+            let (st, text) =
+                http_req_tcp(addr, "POST", &format!("/v1/sessions/{sid_s}/btw"), Some(&body), &[])
+                    .await;
+            assert_eq!(st, 200, "btw action {action} failed: {text}");
+            serde_json::from_str::<agy_protocol::wire::BtwActionResponse>(&text).unwrap()
+        }
+    };
+
+    let b_pop = post_btw("pop_queued").await;
+    assert_eq!(b_pop.popped_text.as_deref(), Some("btw-2"));
+    assert_eq!(b_pop.banner.as_deref(), Some("Popped queued /btw prompt"));
+    assert!(b_pop.tabs[0].working);
+    assert_eq!(b_pop.tabs[0].queued_prompts, vec!["btw-1"]);
+
+    let b_drop = post_btw("drop_queued").await;
+    assert_eq!(b_drop.popped_text, None);
+    assert_eq!(b_drop.banner.as_deref(), Some("Dropped queued /btw prompt"));
+    assert!(b_drop.tabs[0].working);
+    assert!(b_drop.tabs[0].queued_prompts.is_empty());
+
+    let b_empty = post_btw("pop_queued").await;
+    assert_eq!(b_empty.popped_text, None);
+    assert_eq!(b_empty.banner.as_deref(), Some("/btw queue is empty"));
+    assert!(b_empty.tabs[0].working);
+
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&sid).unwrap().btw_tabs[0].queued_prompts =
+            vec!["x".into(), "y".into()];
+    }
+    let b_clear = post_btw("clear_queued").await;
+    assert!(b_clear.tabs[0].queued_prompts.is_empty());
+    assert!(b_clear.tabs[0].working);
+    assert_eq!(b_clear.banner.as_deref(), Some("Cleared 2 queued /btw prompts"));
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

@@ -7,7 +7,8 @@ use agy_protocol::session::{
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, CreateSessionRequest, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, expand_folder_query_path, parse_folder_input,
+    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, expand_folder_query_path,
+    parse_folder_input,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -1837,10 +1838,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
 
     let is_gw = crate::queries::sessions::is_active_session_gw(&app.replica, &app.view);
     app.modal = AppModal::None;
-    let collides_dialog = !app.replica.pending_dialogs.is_empty()
-        && (crate::input::keymap::key_matches(&key, &km.toast_allow)
-            || crate::input::keymap::key_matches(&key, &km.toast_deny));
-    if !collides_dialog && crate::input::keymap::key_matches(&key, &km.toggle_session_board) {
+    if crate::input::keymap::key_matches(&key, &km.toggle_session_board) {
         return crate::input::board::toggle_session_board(app, now_ms);
     }
     if crate::input::keymap::key_matches(&key, &km.keymap_help) {
@@ -1880,6 +1878,12 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         KeyCode::Char('e') if is_gw => {
             crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Save), now_ms)
         }
+        KeyCode::Char('e') if !is_gw => {
+            crate::reduce::action::queue_action_active(app, QueueActionRequest::PopLast)
+        }
+        KeyCode::Char('E') if !is_gw => {
+            crate::reduce::action::queue_action_active(app, QueueActionRequest::DropLast)
+        }
         KeyCode::Char('w') => {
             if is_gw {
                 crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Chats), now_ms)
@@ -1908,7 +1912,10 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('i') => {
-            app.modal = AppModal::ToastInbox { selected_idx: 0 };
+            app.modal = AppModal::ToastInbox {
+                selected_idx: 0,
+                action_idx: 0,
+            };
             Vec::new()
         }
         KeyCode::Char('j') => crate::reduce::action::cycle_session(app, 1, now_ms),
@@ -1981,20 +1988,13 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         }
         KeyCode::Char('v') => crate::input::slash::dispatch_slash_command(app, SlashCommand::View(None), now_ms),
         KeyCode::Char('a') => {
-            if !app.replica.pending_dialogs.is_empty() {
-                crate::reduce::action::reply_newest_dialog(app, 0)
-            } else {
-                app.set_focus(FocusPane::CenterComposer);
-                app.view.composer_editor.set_text("/attach ".to_string());
-                app.view.composer_editor.cursor = app.view.composer_editor.text.len();
-                app.view.composer_editor.enter_insert_mode();
-                Vec::new()
-            }
+            app.set_focus(FocusPane::CenterComposer);
+            app.view.composer_editor.set_text("/attach ".to_string());
+            app.view.composer_editor.cursor = app.view.composer_editor.text.len();
+            app.view.composer_editor.enter_insert_mode();
+            Vec::new()
         }
         KeyCode::Char('d') => {
-            if !app.replica.pending_dialogs.is_empty() {
-                return crate::reduce::action::reply_newest_dialog(app, 1);
-            }
             if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
                 crate::reduce::action::open_confirm_delete(app, active.id, active.title, active.rev);
             }
@@ -2824,7 +2824,10 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                     Vec::new()
                 }
                 "inbox" => {
-                    app.modal = AppModal::ToastInbox { selected_idx: 0 };
+                    app.modal = AppModal::ToastInbox {
+                        selected_idx: 0,
+                        action_idx: 0,
+                    };
                     Vec::new()
                 }
                 "keys" => {
@@ -3605,10 +3608,30 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
 }
 
 pub(crate) fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
-    let len = app.replica.toast_inbox.len();
-    let AppModal::ToastInbox { selected_idx } = &mut app.modal else {
+    let inbox = &app.replica.toast_inbox;
+    let len = inbox.len();
+    let AppModal::ToastInbox {
+        selected_idx,
+        action_idx,
+    } = &mut app.modal
+    else {
         return Vec::new();
     };
+    let action_count = |rec: &agy_protocol::session::ToastRecord| -> usize {
+        if !rec.resolved && !rec.actions.is_empty() {
+            rec.actions.len()
+        } else {
+            1
+        }
+    };
+    if len > 0 {
+        *selected_idx = (*selected_idx).min(len - 1);
+        let cur_n = action_count(&inbox[*selected_idx]);
+        *action_idx = (*action_idx).min(cur_n - 1);
+    } else {
+        *selected_idx = 0;
+        *action_idx = 0;
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
             app.modal = AppModal::None;
@@ -3616,37 +3639,88 @@ pub(crate) fn handle_inbox_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> 
         }
         KeyCode::Char('k') | KeyCode::Up => {
             if len > 0 {
-                *selected_idx = (*selected_idx).min(len - 1).saturating_sub(1);
+                if *action_idx > 0 {
+                    *action_idx -= 1;
+                } else if *selected_idx > 0 {
+                    *selected_idx -= 1;
+                    *action_idx = action_count(&inbox[*selected_idx]).saturating_sub(1);
+                }
             }
             Vec::new()
         }
         KeyCode::Char('j') | KeyCode::Down => {
             if len > 0 {
-                *selected_idx = (*selected_idx + 1).min(len - 1);
+                let cur_n = action_count(&inbox[*selected_idx]);
+                if *action_idx + 1 < cur_n {
+                    *action_idx += 1;
+                } else if *selected_idx + 1 < len {
+                    *selected_idx += 1;
+                    *action_idx = 0;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if len > 0 {
+                let n = action_count(&inbox[*selected_idx]);
+                if n >= 2 {
+                    *action_idx = (*action_idx + 1).min(n - 1);
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Tab => {
+            if len > 0 {
+                let n = action_count(&inbox[*selected_idx]);
+                if n >= 2 {
+                    *action_idx = (*action_idx + 1) % n;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            if len > 0 && action_count(&inbox[*selected_idx]) >= 2 {
+                *action_idx = action_idx.saturating_sub(1);
+            }
+            Vec::new()
+        }
+        KeyCode::BackTab => {
+            if len > 0 {
+                let n = action_count(&inbox[*selected_idx]);
+                if n >= 2 {
+                    *action_idx = (*action_idx + n - 1) % n;
+                }
             }
             Vec::new()
         }
         KeyCode::Char('g') => {
             *selected_idx = 0;
+            *action_idx = 0;
             Vec::new()
         }
         KeyCode::Char('G') => {
             *selected_idx = len.saturating_sub(1);
+            *action_idx = 0;
             Vec::new()
         }
         KeyCode::Enter => {
-            let idx = (*selected_idx).min(len.saturating_sub(1));
-            if let Some(rec) = app.replica.toast_inbox.get(idx)
-                && !rec.resolved
-                && let Some(act) = rec.actions.first()
-            {
-                return vec![HubCommand::ReplyToastAction {
-                    toast_id: rec.id.clone(),
-                    req: ActionReplyRequest {
-                        action_id: act.id.clone(),
-                        undo_token: act.undo_token.clone(),
-                    },
-                }];
+            let reply = inbox
+                .get(*selected_idx)
+                .filter(|rec| !rec.resolved)
+                .and_then(|rec| {
+                    rec.actions.get(*action_idx).map(|act| {
+                        HubCommand::ReplyToastAction {
+                            toast_id: rec.id.clone(),
+                            req: ActionReplyRequest {
+                                action_id: act.id.clone(),
+                                undo_token: act.undo_token.clone(),
+                            },
+                        }
+                    })
+                });
+            if let Some(cmd) = reply {
+                app.modal = AppModal::None;
+                return vec![cmd];
             }
             Vec::new()
         }

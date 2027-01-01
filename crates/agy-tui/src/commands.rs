@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 30] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -27,6 +27,7 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
     SlashCommandSpec { name: "stop", usage: "/stop", summary: "Stop or interrupt active running task (Alt+C)" },
     SlashCommandSpec { name: "undo", usage: "/undo", summary: "Revert latest question and file edits (Alt+U)" },
     SlashCommandSpec { name: "redo", usage: "/redo", summary: "Restore last reverted question and file edits" },
+    SlashCommandSpec { name: "queue", usage: "/queue [edit|drop|clear]", summary: "Edit, drop, or clear queued prompts" },
     SlashCommandSpec { name: "swarm", usage: "/swarm <task>", summary: "Launch multi-agent swarm prompt" },
     SlashCommandSpec { name: "boost", usage: "/boost <task>", summary: "Launch Boost orchestrator prompt" },
     SlashCommandSpec { name: "teamwork", usage: "/teamwork <task>", summary: "Launch teamwork orchestrator prompt" },
@@ -161,6 +162,13 @@ pub enum PotetoModeCmdAction {
     LockAndRunTask { task: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueCmdAction {
+    Edit,
+    Drop,
+    Clear,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Agy(AgyCmdAction),
@@ -194,6 +202,7 @@ pub enum SlashCommand {
     CancelTurn,
     UndoTurn,
     RedoTurn,
+    Queue(QueueCmdAction),
     Orchestrator { kind: OrchestratorKind, task: String },
     Details(DetailsCmdAction),
     Attach(AttachCmd),
@@ -337,6 +346,7 @@ pub fn parse_slash_command(
         "stop" | "cancel" => Ok(SlashCommand::CancelTurn),
         "undo" => Ok(SlashCommand::UndoTurn),
         "redo" => Ok(SlashCommand::RedoTurn),
+        "queue" => parse_queue(rest),
         "swarm" => parse_orchestrator(OrchestratorKind::Swarm, rest),
         "boost" => parse_orchestrator(OrchestratorKind::Boost, rest),
         "teamwork" => parse_orchestrator(OrchestratorKind::Teamwork, rest),
@@ -720,6 +730,16 @@ fn parse_view(rest: &str) -> Result<SlashCommand, String> {
     Ok(SlashCommand::View(Some(idx)))
 }
 
+fn parse_queue(rest: &str) -> Result<SlashCommand, String> {
+    let action = match rest.trim().to_ascii_lowercase().as_str() {
+        "" | "edit" | "pop" => QueueCmdAction::Edit,
+        "drop" | "remove" | "cancel" => QueueCmdAction::Drop,
+        "clear" | "all" => QueueCmdAction::Clear,
+        _ => return Err("Usage: /queue [edit|drop|clear]".to_string()),
+    };
+    Ok(SlashCommand::Queue(action))
+}
+
 fn parse_gw(rest: &str) -> Result<SlashCommand, String> {
     if rest.is_empty() {
         return Ok(SlashCommand::Gw(GwCmdAction::Status));
@@ -799,11 +819,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_29_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
+    fn catalog_has_all_30_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 30);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 31);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/trash"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
@@ -1037,6 +1057,9 @@ mod tests {
             p("/gw status"),
             p("/gemini-web-config"),
             p("/gemini-web-status"),
+            p("/queue edit"),
+            p("/queue drop"),
+            p("/queue clear"),
         ];
         for cmd in &non_draining {
             assert!(
@@ -1049,7 +1072,19 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 30);
+        assert_eq!(p("/queue"), SlashCommand::Queue(QueueCmdAction::Edit));
+        assert_eq!(p("/queue edit"), SlashCommand::Queue(QueueCmdAction::Edit));
+        assert_eq!(p("/queue pop"), SlashCommand::Queue(QueueCmdAction::Edit));
+        assert_eq!(p("/queue drop"), SlashCommand::Queue(QueueCmdAction::Drop));
+        assert_eq!(p("/queue remove"), SlashCommand::Queue(QueueCmdAction::Drop));
+        assert_eq!(p("/queue cancel"), SlashCommand::Queue(QueueCmdAction::Drop));
+        assert_eq!(p("/queue clear"), SlashCommand::Queue(QueueCmdAction::Clear));
+        assert_eq!(p("/queue all"), SlashCommand::Queue(QueueCmdAction::Clear));
+        assert_eq!(
+            parse_slash_command("/queue bogus", &[]),
+            Some(Err("Usage: /queue [edit|drop|clear]".to_string()))
+        );
         assert_eq!(p("/stop"), SlashCommand::CancelTurn);
         assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
         assert_eq!(p("/STOP"), SlashCommand::CancelTurn);
@@ -1092,8 +1127,9 @@ mod tests {
         assert_eq!(p("/quit"), SlashCommand::Quit);
         assert_eq!(p("/exit"), SlashCommand::Quit);
         let q_matches = autocomplete_composer_slash_commands("/q", &[]);
-        assert_eq!(q_matches.len(), 1);
+        assert_eq!(q_matches.len(), 2);
         assert_eq!(q_matches[0].0, "/quit");
+        assert_eq!(q_matches[1].0, "/queue [edit|drop|clear]");
         assert_eq!(p("/help"), SlashCommand::Keys(KeysCmdAction::Open));
         assert_eq!(p("/hotkeys"), SlashCommand::Keys(KeysCmdAction::Open));
         assert_eq!(p("/rename"), SlashCommand::Rename { title: None });

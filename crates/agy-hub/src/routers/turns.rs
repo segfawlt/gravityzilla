@@ -1,4 +1,6 @@
-use agy_protocol::wire::{BtwActionRequest, PatchSessionModelRequest, SendPromptRequest};
+use agy_protocol::wire::{
+    BtwActionRequest, PatchSessionModelRequest, QueueActionRequest, SendPromptRequest,
+};
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -43,6 +45,17 @@ pub(crate) async fn redo_turn(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match ctx.redo_turn_op(id).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => coordinator_err_response(err),
+    }
+}
+
+pub(crate) async fn queue_action(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<QueueActionRequest>,
+) -> Response {
+    match ctx.queue_action_op(id, req) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => coordinator_err_response(err),
     }

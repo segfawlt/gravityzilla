@@ -8,8 +8,8 @@ use agy_protocol::session::{
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
     BtwActionResponse, CreateSessionRequest, FolderCandidateDto, HubEnvelope, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, SendPromptRequest, TurnRevertResponse,
-    WorkspaceActionRequest,
+    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, QueueActionResponse,
+    SendPromptRequest, TurnRevertResponse, WorkspaceActionRequest,
 };
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -74,6 +74,10 @@ pub enum HubCommand {
     CancelTurn(SessionId),
     RevertTurn(SessionId),
     RedoTurn(SessionId),
+    QueueAction {
+        session_id: SessionId,
+        req: QueueActionRequest,
+    },
     PatchModel {
         session_id: SessionId,
         req: PatchSessionModelRequest,
@@ -503,6 +507,63 @@ impl App {
         crate::queries::sessions::resolved_active_btw_tab_id(&self.replica, session_id)
     }
 
+    pub fn apply_queue_action_response(
+        &mut self,
+        session_id: &SessionId,
+        resp: QueueActionResponse,
+    ) {
+        self.replica.update_summary(resp.session);
+        if let Some(text) = resp.popped_text {
+            if self.view.viewed_session_id() == Some(session_id) {
+                self.view.composer_editor.push_undo();
+                if self.view.composer_editor.text.is_empty() {
+                    self.view.composer_editor.set_text(text);
+                    self.view.composer_editor.cursor = self.view.composer_editor.text.len();
+                } else if !text.is_empty() {
+                    let cursor_pos = text.len();
+                    let merged = format!("{text}\n{}", self.view.composer_editor.text);
+                    self.view.composer_editor.set_text(merged);
+                    self.view.composer_editor.cursor = cursor_pos;
+                }
+                self.view.composer_editor.history_idx = None;
+                self.view.composer_editor.enter_insert_mode();
+                if !resp.popped_attachments.is_empty() {
+                    let existing = std::mem::take(&mut self.view.queued_attachments);
+                    self.view.queued_attachments = resp.popped_attachments;
+                    self.view.queued_attachments.extend(existing);
+                }
+                self.set_focus(FocusPane::CenterComposer);
+                self.view.scroll_offset_from_bottom = 0;
+                self.view.history_pinned_msg_id = None;
+            } else {
+                if !text.is_empty() {
+                    let cursor_pos = text.len();
+                    match self.view.session_drafts.get_mut(session_id) {
+                        Some((existing, cursor)) if !existing.is_empty() => {
+                            *existing = format!("{text}\n{existing}");
+                            *cursor = cursor_pos;
+                        }
+                        _ => {
+                            self.view
+                                .session_drafts
+                                .insert(session_id.clone(), (text, cursor_pos));
+                        }
+                    }
+                }
+                if !resp.popped_attachments.is_empty() {
+                    let mut merged = resp.popped_attachments;
+                    if let Some(existing) = self.view.attachment_drafts.remove(session_id) {
+                        merged.extend(existing);
+                    }
+                    self.view
+                        .attachment_drafts
+                        .insert(session_id.clone(), merged);
+                }
+            }
+        }
+        self.view.status_banner = Some(resp.banner);
+    }
+
     pub fn apply_btw_action_response(
         &mut self,
         session_id: &SessionId,
@@ -516,6 +577,25 @@ impl App {
         }
         if let Some(promoted) = resp.promoted_session {
             self.replica.update_summary(promoted);
+        }
+        if let Some(text) = resp.popped_text
+            && self.view.viewed_session_id() == Some(session_id)
+        {
+            self.view.btw_editor.push_undo();
+            if self.view.btw_editor.text.is_empty() {
+                self.view.btw_editor.set_text(text);
+                self.view.btw_editor.cursor = self.view.btw_editor.text.len();
+            } else if !text.is_empty() {
+                let cursor_pos = text.len();
+                let merged = format!("{text}\n{}", self.view.btw_editor.text);
+                self.view.btw_editor.set_text(merged);
+                self.view.btw_editor.cursor = cursor_pos;
+            }
+            self.view.btw_editor.history_idx = None;
+            self.view.btw_editor.enter_insert_mode();
+        }
+        if let Some(banner) = resp.banner {
+            self.view.status_banner = Some(banner);
         }
     }
 

@@ -9,7 +9,7 @@ use crate::routers::{
     PROMPT_BODY_LIMIT_BYTES, agy_command_remote, archive_session, bootstrap_remote, btw_action,
     cancel_turn, create_session_remote, delete_session, events_sse_remote, get_config_remote,
     get_folders, get_session, get_session_margin, health, mark_session_read, patch_model,
-    patch_triage_remote, pin_model, rename_session, reply_dialog, reply_elicitation,
+    patch_triage_remote, pin_model, queue_action, rename_session, reply_dialog, reply_elicitation,
     resolve_launch_cwd_handler, send_prompt, toast_action, unarchive_session, unpin_model,
     update_config_remote, workspaces, revert_turn, redo_turn,
 };
@@ -37,6 +37,7 @@ pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/v1/sessions/{id}/revert", post(revert_turn))
         .route("/v1/sessions/{id}/redo", post(redo_turn))
+        .route("/v1/sessions/{id}/queue", post(queue_action))
         .route("/v1/sessions/{id}/model", patch(patch_model))
         .route(
             "/v1/sessions/{id}/btw",

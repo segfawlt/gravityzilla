@@ -354,11 +354,7 @@ impl ToastEngine {
             .map(|(i, label)| ToastAction {
                 id: format!("opt_{i}"),
                 label: label.clone(),
-                hotkey_hint: match i {
-                    0 => Some("alt+a".into()),
-                    1 => Some("alt+d".into()),
-                    _ => None,
-                },
+                hotkey_hint: None,
                 dialog_request_id: Some(dialog.request_id.clone()),
                 undo_token: None,
             })
@@ -404,14 +400,14 @@ impl ToastEngine {
             ToastAction {
                 id: "elicit_accept".into(),
                 label: "Accept".into(),
-                hotkey_hint: Some("alt+a".into()),
+                hotkey_hint: None,
                 dialog_request_id: None,
                 undo_token: None,
             },
             ToastAction {
                 id: "elicit_decline".into(),
                 label: "Decline".into(),
-                hotkey_hint: Some("alt+d".into()),
+                hotkey_hint: None,
                 dialog_request_id: None,
                 undo_token: None,
             },

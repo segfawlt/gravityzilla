@@ -42,8 +42,8 @@ fn format_keymap_label(spec: &str) -> String {
 fn keymap_entry(spec: &str, desc: &'static str) -> DynLeaderEntry {
     let Some(chord) = KeyChord::parse(spec) else {
         return (
-            special_key(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-            Cow::Borrowed("Alt+Shift+B"),
+            special_key(KeyCode::Char('a'), KeyModifiers::ALT),
+            Cow::Borrowed("Alt+A"),
             desc,
         );
     };
@@ -312,6 +312,15 @@ fn build_chat_leader_lines(
                 styles,
                 (plain_key('c'), "c", "Stop task"),
                 None,
+            );
+            push_entry_pair(
+                &mut lines,
+                hitboxes,
+                body_area,
+                in_modal,
+                styles,
+                (plain_key('e'), "e", "Edit queued"),
+                Some((plain_key('E'), "E", "Drop queued")),
             );
             push_entry_pair(
                 &mut lines,

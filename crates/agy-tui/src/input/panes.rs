@@ -2,7 +2,7 @@ use agy_protocol::session::{PromptDelivery, SessionId, SessionSummaryLite};
 use agy_protocol::triage::TriageBucket;
 use agy_protocol::wire::{
     AgyCommandRequest, BtwActionRequest, CreateSessionRequest, PatchTriageRequest,
-    SendPromptRequest,
+    QueueActionRequest, SendPromptRequest,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -732,6 +732,28 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                     },
                 }]
             }
+            KeyCode::Up
+                if !ctrl
+                    && !shift
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && app.view.btw_editor.is_empty()
+                    && app.view.btw_editor.history_idx.is_none()
+                    && resolved_tab.as_deref().is_some_and(|tid| {
+                        app.replica
+                            .active_detail
+                            .as_ref()
+                            .filter(|d| d.summary.id == sid)
+                            .and_then(|d| d.btw_tabs.iter().find(|t| t.id == tid))
+                            .is_some_and(|t| !t.queued_prompts.is_empty())
+                    }) =>
+            {
+                vec![HubCommand::BtwAction {
+                    session_id: sid,
+                    req: BtwActionRequest::PopQueued {
+                        tab_id: resolved_tab.unwrap(),
+                    },
+                }]
+            }
             _ => {
                 if !crate::input::keymap::apply_readline_key(&mut app.view.btw_editor, key, app.view.kitty_enhanced)
                     && let KeyCode::Char(ch) = key.code
@@ -1066,6 +1088,18 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 Vec::new()
             }
             KeyCode::Enter => submit_composer(app, PromptDelivery::ImmediateOrQueue, now_ms),
+            KeyCode::Up
+                if !ctrl
+                    && !shift
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && app.view.composer_editor.is_empty()
+                    && app.view.composer_editor.history_idx.is_none()
+                    && app
+                        .active_summary()
+                        .is_some_and(|s| !s.queued_prompts.is_empty()) =>
+            {
+                crate::reduce::action::queue_action_active(app, QueueActionRequest::PopLast)
+            }
             _ => {
                 if !crate::input::keymap::apply_readline_key(
                     &mut app.view.composer_editor,

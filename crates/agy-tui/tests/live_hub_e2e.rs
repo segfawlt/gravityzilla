@@ -19,7 +19,7 @@ use agy_protocol::session::{
     SessionId, SessionPhase,
 };
 use agy_protocol::wire::{
-    BootstrapResponse, CreateSessionRequest, DialogReplyRequest, HubEnvelope, HubPayload,
+    BootstrapResponse, CreateSessionRequest, HubEnvelope, HubPayload,
     MarkReadRequest, RenameSessionRequest, SendPromptRequest,
 };
 use agy_tui::app::{App, HubCommand};
@@ -376,35 +376,34 @@ for raw in sys.stdin:
     app.apply_frame_output(frame_out.unwrap());
     assert!(screen_text(&term).contains("Write report.txt"));
 
-    let allow_cmds = app.handle_key(
-        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
-        2_500,
-    );
+    // Alt+A opens Session Board rather than hijacking the permission dialog.
+    let board_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 2_400);
+    assert!(board_cmds.is_empty());
+    assert!(app.view.fullscreen_board);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 2_450);
+    assert!(!app.view.fullscreen_board);
+
+    // Open Toast Inbox (Alt+I) and press Enter on the first action (Allow) -> ReplyToastAction.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT), 2_480);
+    let allow_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 2_500);
     assert_eq!(allow_cmds.len(), 1);
-    if let HubCommand::ReplyDialog { request_id, choice } = &allow_cmds[0] {
-        let first_status = client
-            .reply_dialog(
-                request_id,
-                &DialogReplyRequest {
-                    choice: choice.clone(),
-                },
-            )
-            .await
-            .unwrap();
+    if let HubCommand::ReplyToastAction { toast_id, req } = &allow_cmds[0] {
+        let first_status = client.reply_action(toast_id, req).await.unwrap();
         assert_eq!(first_status.as_u16(), 200);
 
         let dup_status = client
-            .reply_dialog(
-                request_id,
-                &DialogReplyRequest {
-                    choice: "Deny".to_string(),
+            .reply_action(
+                toast_id,
+                &agy_protocol::wire::ActionReplyRequest {
+                    action_id: "opt_1".to_string(),
+                    undo_token: None,
                 },
             )
             .await
             .unwrap();
         assert_eq!(dup_status.as_u16(), 409);
     } else {
-        panic!("expected ReplyDialog command");
+        panic!("expected ReplyToastAction command, got {allow_cmds:?}");
     }
 
     let turn_deadline = Instant::now() + Duration::from_secs(5);
@@ -2884,4 +2883,220 @@ async fn btw_close_prompt_then_patch_model_and_client_retry_recovery_e2e() {
     assert_eq!(outcome.result.unwrap().active_tab.as_deref(), Some("btw-2"));
 
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_pop_and_drop_syncs_across_clients_without_cancelling_turn() {
+    let base = TempBase::new("queue-multi-client");
+    let work_dir = base.0.join("repo");
+    fs::create_dir_all(&work_dir).unwrap();
+    let started_flag = base.0.join("started.flag");
+    let release_flag = base.0.join("release.flag");
+    let script = base.0.join("mock_hold_agy.py");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+STARTED = pathlib.Path({started:?})
+RELEASE = pathlib.Path({release:?})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"acp-q-1"}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        STARTED.write_text("1")
+        while not RELEASE.exists():
+            time.sleep(0.02)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"done"}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+    elif mid is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+            started = started_flag.to_string_lossy(),
+            release = release_flag.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let srv = TestHubServer::start(&base, Some(script)).await;
+    let client1 = HubClient::from_unix(&srv.paths.sock_path);
+    let client2 = HubClient::from_unix(&srv.paths.sock_path);
+
+    let boot1 = client1.bootstrap().await.unwrap();
+    let boot2 = client2.bootstrap().await.unwrap();
+    let mut app1 = App::new(work_dir.display().to_string());
+    let mut app2 = App::new(work_dir.display().to_string());
+    app1.apply_bootstrap(boot1.clone());
+    app2.apply_bootstrap(boot2.clone());
+
+    let (tx1, mut rx1) = mpsc::unbounded_channel::<HubEnvelope>();
+    let (tx2, mut rx2) = mpsc::unbounded_channel::<HubEnvelope>();
+    let c1 = client1.clone();
+    let c2 = client2.clone();
+    let t1 = tokio::spawn(async move {
+        let _ = c1.stream_events(Some((boot1.hub_epoch, boot1.snapshot_seq)), tx1).await;
+    });
+    let t2 = tokio::spawn(async move {
+        let _ = c2.stream_events(Some((boot2.hub_epoch, boot2.snapshot_seq)), tx2).await;
+    });
+
+    let created = client1
+        .create_session(&CreateSessionRequest {
+            cwd: work_dir.display().to_string(),
+            title: Some("Queue Sync".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    drain_until(&mut app1, &mut rx1, |a| a.replica.sessions.contains_key(&created.id)).await;
+    drain_until(&mut app2, &mut rx2, |a| a.replica.sessions.contains_key(&created.id)).await;
+    let _ = app1.select_viewed_session(&created.id, 1_000);
+    let _ = app2.select_viewed_session(&created.id, 1_000);
+
+    client1
+        .send_prompt(
+            created.id.as_str(),
+            &SendPromptRequest {
+                client_msg_id: "c-hold".into(),
+                text: "hold turn".into(),
+                delivery: PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started_flag.exists() {
+        assert!(Instant::now() < deadline, "mock hold turn never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for (cid, txt) in [("c-q1", "first follow-up"), ("c-q2", "second follow-up")] {
+        client1
+            .send_prompt(
+                created.id.as_str(),
+                &SendPromptRequest {
+                    client_msg_id: cid.into(),
+                    text: txt.into(),
+                    delivery: PromptDelivery::ImmediateOrQueue,
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    drain_until(&mut app1, &mut rx1, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.queued_prompts.len() == 2 && s.phase == SessionPhase::Working)
+    })
+    .await;
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.queued_prompts.len() == 2 && s.phase == SessionPhase::Working)
+    })
+    .await;
+
+    // Client 1 presses Up on empty composer -> pops last queued prompt -> syncs to client 2.
+    let up_cmds = app1.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_100);
+    assert_eq!(
+        up_cmds,
+        vec![HubCommand::QueueAction {
+            session_id: created.id.clone(),
+            req: agy_protocol::wire::QueueActionRequest::PopLast,
+        }]
+    );
+    let pop_resp = client1
+        .queue_action(
+            created.id.as_str(),
+            &agy_protocol::wire::QueueActionRequest::PopLast,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pop_resp.popped_text.as_deref(), Some("second follow-up"));
+    app1.apply_queue_action_response(&created.id, pop_resp);
+    assert_eq!(app1.view.composer_editor.text, "second follow-up");
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.queued_prompts.len() == 1 && s.phase == SessionPhase::Working)
+    })
+    .await;
+
+    // Client 1 drops remaining queued prompt via Leader 'E' -> syncs to client 2 while turn keeps running.
+    app1.modal = AppModal::Leader { group_filter: None };
+    let drop_cmds = app1.handle_key(
+        KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT),
+        1_200,
+    );
+    assert_eq!(
+        drop_cmds,
+        vec![HubCommand::QueueAction {
+            session_id: created.id.clone(),
+            req: agy_protocol::wire::QueueActionRequest::DropLast,
+        }]
+    );
+    let drop_resp = client1
+        .queue_action(
+            created.id.as_str(),
+            &agy_protocol::wire::QueueActionRequest::DropLast,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drop_resp.dropped_count, 1);
+    app1.apply_queue_action_response(&created.id, drop_resp);
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.queued_prompts.is_empty() && s.phase == SessionPhase::Working)
+    })
+    .await;
+
+    // Drain-race safety: PopLast on empty queue returns benign banner without cancelling active turn.
+    let empty_resp = client1
+        .queue_action(
+            created.id.as_str(),
+            &agy_protocol::wire::QueueActionRequest::PopLast,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.popped_text, None);
+    assert_eq!(empty_resp.dropped_count, 0);
+    assert_eq!(empty_resp.banner, "Queue is empty");
+    assert_eq!(empty_resp.session.phase, SessionPhase::Working);
+
+    fs::write(&release_flag, "1").unwrap();
+    drain_until(&mut app1, &mut rx1, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.phase == SessionPhase::Idle)
+    })
+    .await;
+
+    t1.abort();
+    t2.abort();
+    srv.shutdown().await;
 }

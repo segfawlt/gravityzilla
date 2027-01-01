@@ -227,10 +227,25 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             return Vec::new();
         }
         if app.view.fullscreen_btw {
+            if !app.view.btw_editor.is_empty() {
+                app.view.btw_editor.push_undo();
+                app.view.btw_editor.clear();
+                app.view.btw_editor.enter_insert_mode();
+                return Vec::new();
+            }
             crate::reduce::action::exit_fullscreen_btw(app);
             return Vec::new();
         }
         if app.view.focus != FocusPane::CenterComposer {
+            if app.view.focus == FocusPane::RightDock
+                && app.view.right_dock_mode == crate::state::view::RightDockMode::Btw
+                && !app.view.btw_editor.is_empty()
+            {
+                app.view.btw_editor.push_undo();
+                app.view.btw_editor.clear();
+                app.view.btw_editor.enter_insert_mode();
+                return Vec::new();
+            }
             app.set_focus(FocusPane::CenterComposer);
             return Vec::new();
         }
@@ -241,10 +256,15 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             app.view.composer_editor.enter_normal_mode();
             return Vec::new();
         }
-        if !app.view.composer_editor.is_empty() {
+        if !app.view.composer_editor.is_empty() || !app.view.queued_attachments.is_empty() {
             app.view.composer_editor.push_undo();
             app.view.composer_editor.clear();
             app.view.composer_editor.enter_insert_mode();
+            app.view.queued_attachments.clear();
+            if let Some(sid) = app.view.viewed_session_id().cloned() {
+                app.view.session_drafts.remove(&sid);
+                app.view.attachment_drafts.remove(&sid);
+            }
             return Vec::new();
         }
         if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
@@ -270,14 +290,6 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
                 if key_matches(&key, &km.model_picker) {
                     app.modal = AppModal::None;
                     return Vec::new();
-                }
-                if key_matches(&key, &km.toast_allow) && !app.replica.pending_dialogs.is_empty()
-                {
-                    return crate::reduce::action::reply_newest_dialog(app, 0);
-                }
-                if key_matches(&key, &km.toast_deny) && !app.replica.pending_dialogs.is_empty()
-                {
-                    return crate::reduce::action::reply_newest_dialog(app, 1);
                 }
                 if key_matches(&key, &km.toast_undo) {
                     return crate::reduce::action::trigger_newest_undo(app);
@@ -433,7 +445,10 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.toast_inbox) {
-        app.modal = AppModal::ToastInbox { selected_idx: 0 };
+        app.modal = AppModal::ToastInbox {
+            selected_idx: 0,
+            action_idx: 0,
+        };
         return Vec::new();
     }
     if key_matches(&key, &km.open_folder) {
@@ -557,12 +572,6 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         }
         return Vec::new();
     }
-    if key_matches(&key, &km.toast_allow) && !app.replica.pending_dialogs.is_empty() {
-        return crate::reduce::action::reply_newest_dialog(app, 0);
-    }
-    if key_matches(&key, &km.toast_deny) && !app.replica.pending_dialogs.is_empty() {
-        return crate::reduce::action::reply_newest_dialog(app, 1);
-    }
     if key_matches(&key, &km.toggle_session_board) {
         return crate::input::board::toggle_session_board(app, now_ms);
     }
@@ -572,11 +581,6 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return crate::reduce::action::open_delete_active_or_close_draft(app, now_ms);
     }
     if key_matches(&key, &km.delete_session) {
-        if !app.replica.pending_dialogs.is_empty()
-            && km.delete_session.trim().eq_ignore_ascii_case(km.toast_deny.trim())
-        {
-            return crate::reduce::action::reply_newest_dialog(app, 1);
-        }
         return crate::reduce::action::open_delete_active_or_close_draft(app, now_ms);
     }
     if key_matches(&key, &km.toast_undo) {

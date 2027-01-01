@@ -1,14 +1,15 @@
 use agy_protocol::session::{PromptDelivery, ProviderKind};
 use agy_protocol::wire::{
     AgyCommandRequest, BtwActionRequest, CreateSessionRequest, OpenWebChatRequest,
-    PatchSessionModelRequest, SendPromptRequest, expand_folder_query_path,
+    PatchSessionModelRequest, QueueActionRequest, SendPromptRequest, expand_folder_query_path,
 };
 
 use crate::app::{App, HubCommand};
 use crate::commands::{
     AgyCmdAction, AttachCmd, AutoCompactCmdAction, ClipTarget, DetailsCmdAction,
     GeminiWebConfigAction, GwCmdAction, KeysCmdAction, MarginCmdAction,
-    ModeCmdAction, PotetoModeCmdAction, SlashCommand, command_drains_attachments, expand_orchestrator_prompt,
+    ModeCmdAction, PotetoModeCmdAction, QueueCmdAction, SlashCommand, command_drains_attachments,
+    expand_orchestrator_prompt,
 };
 use crate::state::modal::AppModal;
 use crate::state::view::{FocusPane, RightDockMode};
@@ -707,6 +708,14 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::UndoTurn => crate::reduce::action::revert_active_turn(app),
         SlashCommand::RedoTurn => crate::reduce::action::redo_active_turn(app),
+        SlashCommand::Queue(action) => {
+            let req = match action {
+                QueueCmdAction::Edit => QueueActionRequest::PopLast,
+                QueueCmdAction::Drop => QueueActionRequest::DropLast,
+                QueueCmdAction::Clear => QueueActionRequest::ClearAll,
+            };
+            crate::reduce::action::queue_action_active(app, req)
+        }
         SlashCommand::PotetoMode(action) => dispatch_poteto_mode(app, action, now_ms),
         SlashCommand::DynamicAcp { raw } => {
             if app.view.is_draft() {
