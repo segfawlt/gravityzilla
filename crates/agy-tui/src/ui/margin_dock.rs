@@ -16,7 +16,10 @@ use crate::state::view::{
     ClientViewState, FocusPane, LinkHitbox, PaneId, RightDockMode, RightDockTabHit, UiHitMap,
 };
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
-use crate::queries::sessions::{active_summary, is_detail_open, shortcuts_visible};
+use crate::queries::sessions::{
+    WorkspaceDisplayInfo, active_summary, is_detail_open, resolve_active_workspace_display,
+    resolve_workspace_display_for_session, shortcuts_visible,
+};
 use crate::queries::telemetry::{
     TelemetryThresholds, health_telemetry, outcome_tone, select_weekly_bucket, session_phase_tone,
 };
@@ -393,6 +396,64 @@ pub(crate) struct MarginRenderOpts<'a> {
     pub in_modal: bool,
     pub session_title: Option<&'a str>,
     pub poteto_mode: bool,
+    pub workspace: Option<&'a WorkspaceDisplayInfo>,
+}
+
+fn build_canvas_workspace_rows(
+    ws: &WorkspaceDisplayInfo,
+    inner_width: usize,
+    th: &ThemeStyles,
+) -> Vec<Line<'static>> {
+    build_workspace_rows(
+        Some(ws),
+        inner_width,
+        th.canvas_style(),
+        th.muted_style(),
+        th.tone_style(SemanticTone::AccentSecondary, false),
+        th.tone_style(SemanticTone::WarningAmber, false),
+    )
+}
+
+fn build_workspace_rows(
+    workspace: Option<&WorkspaceDisplayInfo>,
+    inner_width: usize,
+    text_st: Style,
+    muted_st: Style,
+    wt_st: Style,
+    warn_st: Style,
+) -> Vec<Line<'static>> {
+    let Some(ws) = workspace else {
+        return Vec::new();
+    };
+    let val_w = inner_width.saturating_sub(LABEL_COL).max(1);
+    let mut rows = Vec::new();
+    if let Some(proj) = ws.project_path.as_deref() {
+        let (disp, val_st) = if ws.is_home && ws.is_new_chat {
+            let msg = if val_w >= "~ (no project rules)".width() {
+                "~ (no project rules)".to_string()
+            } else {
+                trunc_to_width("~ (no rules)", val_w)
+            };
+            (msg, warn_st)
+        } else {
+            (crate::ui::truncate_path_left(proj, val_w), text_st)
+        };
+        rows.push(Line::from(vec![
+            Span::styled(format!("{:<LABEL_COL$}", "PROJ"), muted_st),
+            Span::styled(disp, val_st),
+        ]));
+    }
+    if let Some(wt) = ws.worktree.as_deref() {
+        let mut spans = vec![Span::styled(format!("{:<LABEL_COL$}", "WT"), muted_st)];
+        if val_w >= 3 {
+            spans.push(Span::styled("⎇ ".to_string(), wt_st));
+            spans.push(Span::styled(trunc_to_width(wt, val_w - 2), wt_st));
+        } else {
+            spans.push(Span::styled(trunc_to_width(wt, val_w), wt_st));
+        }
+        rows.push(Line::from(spans));
+    }
+    rows
 }
 
 pub(crate) fn resolve_poteto_mode_label(
@@ -724,6 +785,22 @@ fn build_margin_summary_lines_with_layout(
         Style::default().fg(to_ratatui_color(p.accent_primary)),
         surface_bg,
     );
+    let wt_st = with_surface_bg(
+        th.tone_style(SemanticTone::AccentSecondary, false),
+        surface_bg,
+    );
+    let warn_st = with_surface_bg(
+        th.tone_style(SemanticTone::WarningAmber, false),
+        surface_bg,
+    );
+    let workspace_rows = build_workspace_rows(
+        opts.workspace,
+        inner_width,
+        text_st,
+        muted_st,
+        wt_st,
+        warn_st,
+    );
     let Some(m) = margin else {
         let mut lines = Vec::new();
         if let Some(sl) = sess_line {
@@ -731,6 +808,7 @@ fn build_margin_summary_lines_with_layout(
         } else if available_height.is_some_and(|h| h >= 3) {
             push_blanks(&mut lines, 1);
         }
+        lines.extend(workspace_rows);
         if let Some(mode_txt) = resolve_poteto_mode_label(opts.poteto_mode, None) {
             lines.extend(wrap_labelled_lines(
                 "MODE",
@@ -897,6 +975,7 @@ fn build_margin_summary_lines_with_layout(
     let has_used = !used_lines.is_empty();
     let has_alerts = !diag_rows.is_empty() || !watch_rows.is_empty();
     let base_non_plan_rows = sess_rows.len()
+        + workspace_rows.len()
         + mode_rows.len()
         + topic_rows.len()
         + sess_summary_rows.len()
@@ -946,9 +1025,10 @@ fn build_margin_summary_lines_with_layout(
         + usize::from(has_exec || has_used)
         + usize::from(has_exec && has_used)
         + usize::from(has_alerts);
-    let pair_slots = usize::from(!sess_rows.is_empty() || !mode_rows.is_empty())
-        + 1
-        + usize::from(has_plan && !res_rows.is_empty());
+    let pair_slots =
+        usize::from(!sess_rows.is_empty() || !workspace_rows.is_empty() || !mode_rows.is_empty())
+            + 1
+            + usize::from(has_plan && !res_rows.is_empty());
     let plan_gap_slots = visible_plan_items.len().saturating_sub(1);
     let used_gap_slots = used_lines.len().saturating_sub(1);
     let alert_gap_slots = usize::from(!diag_rows.is_empty() && !watch_rows.is_empty());
@@ -970,8 +1050,9 @@ fn build_margin_summary_lines_with_layout(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(available_height.unwrap_or(compact_rows));
     push_blanks(&mut lines, spacing.top_pad);
 
-    if !sess_rows.is_empty() || !mode_rows.is_empty() {
+    if !sess_rows.is_empty() || !workspace_rows.is_empty() || !mode_rows.is_empty() {
         lines.extend(sess_rows);
+        lines.extend(workspace_rows);
         lines.extend(mode_rows);
         push_blanks(&mut lines, spacing.pair_gap);
     }
@@ -1048,19 +1129,28 @@ fn render_margin_body(
     let health = health_telemetry(summary, detail_margin);
 
     if let Some(s) = summary {
-        let phase_txt = match s.phase {
-            SessionPhase::Working => "working",
-            SessionPhase::WaitingInput => "input",
-            SessionPhase::Aborted => "aborted",
-            SessionPhase::Failed => "failed",
-            SessionPhase::Idle => "idle",
+        let ws = resolve_workspace_display_for_session(s, view.home_dir.as_deref(), view.is_remote);
+        let phase_txt = if ws.is_new_chat {
+            "new chat"
+        } else {
+            match s.phase {
+                SessionPhase::Working => "working",
+                SessionPhase::WaitingInput => "input",
+                SessionPhase::Aborted => "aborted",
+                SessionPhase::Failed => "failed",
+                SessionPhase::Idle => "idle",
+            }
         };
         let slot_str = s
             .lifecycle
             .slot_number()
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
-        let phase_tone = session_phase_tone(s.phase, s.unread_done);
+        let phase_tone = if ws.is_new_chat {
+            SemanticTone::AccentPrimary
+        } else {
+            session_phase_tone(s.phase, s.unread_done)
+        };
         let sess_val_w = inner_w.saturating_sub(LABEL_COL);
         let phase_raw = format!("{slot_str}{phase_txt}");
         let phase_cut = trunc_to_width(&phase_raw, sess_val_w);
@@ -1145,6 +1235,7 @@ fn render_margin_body(
                     in_modal: false,
                     session_title: Some(&s.title),
                     poteto_mode: s.poteto_mode,
+                    workspace: Some(&ws),
                 },
                 Some(avail_h),
                 Some(sess_line),
@@ -1205,10 +1296,16 @@ fn render_margin_body(
                     )
                 })
                 .unwrap_or_default();
+            let workspace_rows = build_canvas_workspace_rows(&ws, inner_w, th);
             let rule_count = 1 + usize::from(!plan_rows.is_empty());
             let pair_slots = usize::from(!take_rows.is_empty());
-            let compact_rows =
-                1 + mode_rows.len() + ask_rows.len() + take_rows.len() + plan_rows.len() + rule_count;
+            let compact_rows = 1
+                + workspace_rows.len()
+                + mode_rows.len()
+                + ask_rows.len()
+                + take_rows.len()
+                + plan_rows.len()
+                + rule_count;
             let spacing = compute_margin_spacing(
                 avail_h,
                 compact_rows,
@@ -1220,6 +1317,7 @@ fn render_margin_body(
             );
             push_blanks(&mut lines, spacing.top_pad);
             lines.push(sess_line);
+            lines.extend(workspace_rows);
             lines.extend(mode_rows);
             push_rule_block(&mut lines, indent_rule_line(inner_w, th.rule_style(false)), spacing);
             lines.extend(ask_rows);
@@ -1233,19 +1331,53 @@ fn render_margin_body(
             }
         }
     } else if view.is_draft() {
-        if view.draft().is_some_and(|d| d.poteto_mode) {
-            lines.extend(wrap_labelled_lines(
+        let ws = resolve_active_workspace_display(replica, view);
+        let show_keys = shortcuts_visible(view, modal);
+        let sess_line = Line::from(vec![
+            Span::styled(format!("{:<LABEL_COL$}", "SESS"), th.muted_style()),
+            Span::styled(
+                "new chat",
+                th.tone_style(SemanticTone::AccentPrimary, false),
+            ),
+        ]);
+        let workspace_rows = build_canvas_workspace_rows(&ws, inner_w, th);
+        let mode_rows: Vec<Line<'static>> = if view.draft().is_some_and(|d| d.poteto_mode) {
+            wrap_labelled_lines(
                 "MODE",
                 "poteto",
                 th.tone_style(SemanticTone::AccentPrimary, false),
                 th.muted_style(),
                 inner_w,
-            ));
-        }
-        lines.push(Line::from(Span::styled(
-            "Send a message to start",
-            th.muted_style(),
-        )));
+            )
+        } else {
+            Vec::new()
+        };
+        let (hint_text, hint_st) = if ws.is_home {
+            let msg = if show_keys {
+                "No project rules · Press Alt+O or /folder"
+            } else {
+                "No project rules · /folder"
+            };
+            (msg, th.tone_style(SemanticTone::WarningAmber, false))
+        } else {
+            ("Send a message to start", th.muted_style())
+        };
+        let hint_rows: Vec<Line<'static>> = wrap_to_width(hint_text, inner_w.max(1))
+            .into_iter()
+            .map(|chunk| Line::from(Span::styled(chunk, hint_st)))
+            .collect();
+        let compact_rows = 1 + workspace_rows.len() + mode_rows.len() + 1 + hint_rows.len();
+        let spacing = compute_margin_spacing(avail_h, compact_rows, 1, 0, 0, 0, 0);
+        push_blanks(&mut lines, spacing.top_pad);
+        lines.push(sess_line);
+        lines.extend(workspace_rows);
+        lines.extend(mode_rows);
+        push_rule_block(
+            &mut lines,
+            indent_rule_line(inner_w, th.rule_style(false)),
+            spacing,
+        );
+        lines.extend(hint_rows);
     } else {
         if avail_h >= 3 {
             push_blanks(&mut lines, 1);
@@ -2227,7 +2359,7 @@ mod tests {
         let (replica, view) =
             seed_replica_with_margin(make_session("s1", SessionPhase::Working), Some(margin));
         let inner_w = 22usize; // width 24 minus 2 horizontal margin cols
-        let (lines, _) = render_dock(24, 32, &replica, &view);
+        let (lines, _) = render_dock(24, 34, &replica, &view);
 
         for (i, line) in lines.iter().enumerate() {
             assert!(
@@ -2625,6 +2757,7 @@ mod tests {
                 in_modal: false,
                 session_title: Some("Fix"),
                 poteto_mode: false,
+                workspace: None,
             },
             Vec::new(),
             None,
@@ -2646,6 +2779,7 @@ mod tests {
                 in_modal: true,
                 session_title: Some("Fix"),
                 poteto_mode: true,
+                workspace: None,
             },
             Vec::new(),
             None,
@@ -2681,6 +2815,7 @@ mod tests {
                 in_modal: false,
                 session_title: Some("Fix"),
                 poteto_mode: false,
+                workspace: None,
             },
             Vec::new(),
             None,
@@ -2735,5 +2870,360 @@ mod tests {
         assert!(!render_draft(&view).contains("MODE"));
         view.draft_mut().unwrap().poteto_mode = true;
         assert!(render_draft(&view).contains("poteto"));
+    }
+
+    #[test]
+    fn overview_workspace_rows_normal_dot_wt_and_remote_no_disk_stat() {
+        use agy_protocol::session::{GitSummary, LifecycleState, SessionId, SessionPhase, SessionSummaryLite};
+        use std::fs;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let th = test_theme();
+        let home = PathBuf::from("/home/u");
+        let draw_full = |w: u16, h: u16, rep: &ReplicaStore, v: &ClientViewState| -> String {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| {
+                let _ = crate::ui::render(f, rep, v, &AppModal::None, &th, 1_000);
+            })
+            .unwrap();
+            buffer_rows(&t).join("\n")
+        };
+
+        let mut replica = ReplicaStore::default();
+        let s_norm = SessionSummaryLite {
+            id: SessionId::from("s-norm"),
+            title: "Normal".into(),
+            cwd: "/home/u/Projects/app".into(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(1),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 1,
+            touched: true,
+            ..Default::default()
+        };
+        replica.sessions.insert(s_norm.id.clone(), s_norm.clone());
+        let mut view = ClientViewState::new("/home/u/Projects/app".into(), Some(home.clone()));
+        view.viewed_chat = crate::state::view::ViewedChat::Session(s_norm.id.clone());
+        view.show_right_dock = true;
+        view.right_dock_mode = RightDockMode::Margin;
+
+        let norm_screen = draw_full(120, 24, &replica, &view);
+        assert!(norm_screen.contains("PROJ  ~/Projects/app"));
+        assert!(!norm_screen.contains("WT    "));
+
+        let s_wt = SessionSummaryLite {
+            id: SessionId::from("s-wt"),
+            title: "Dot WT".into(),
+            cwd: "/home/u/Projects/repo/.worktrees/feat-a".into(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(2),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 1,
+            touched: true,
+            ..Default::default()
+        };
+        replica.sessions.insert(s_wt.id.clone(), s_wt.clone());
+        view.viewed_chat = crate::state::view::ViewedChat::Session(s_wt.id.clone());
+        let wt_screen = draw_full(120, 24, &replica, &view);
+        assert!(wt_screen.contains("PROJ  ~/Projects/repo"));
+        assert!(wt_screen.contains("WT    ⎇ feat-a"));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!("agy-remote-nostat-{}-{nanos}", std::process::id()));
+        let real_repo = tmp_root.join("real-repo");
+        let ext_wt = tmp_root.join("ext-linked-wt");
+        let wt_git = real_repo.join(".git/worktrees/ext-linked-wt");
+        fs::create_dir_all(&ext_wt).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::write(ext_wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("gitdir"), format!("{}\n", ext_wt.join(".git").display())).unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/local-only\n").unwrap();
+
+        let s_remote_empty_git = SessionSummaryLite {
+            id: SessionId::from("s-rem-empty"),
+            title: "Remote Empty Git".into(),
+            cwd: ext_wt.display().to_string(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(3),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 1,
+            touched: true,
+            git: GitSummary::default(),
+            ..Default::default()
+        };
+        let mut r_rep = ReplicaStore::default();
+        r_rep.sessions.insert(s_remote_empty_git.id.clone(), s_remote_empty_git.clone());
+        let mut r_view = ClientViewState::new(ext_wt.display().to_string(), Some(tmp_root.clone()));
+        r_view.is_remote = true;
+        r_view.show_right_dock = true;
+        r_view.right_dock_mode = RightDockMode::Margin;
+        r_view.viewed_chat = crate::state::view::ViewedChat::Session(s_remote_empty_git.id.clone());
+        let rem_empty_screen = draw_full(120, 24, &r_rep, &r_view);
+        assert!(rem_empty_screen.contains("PROJ  ~/ext-linked-wt"));
+        assert!(!rem_empty_screen.contains("WT    ⎇ ext-linked-wt"));
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        let s_remote = SessionSummaryLite {
+            id: SessionId::from("s-remote"),
+            title: "Remote WT".into(),
+            cwd: "/nonexistent/remote-worktrees/repo-rem".into(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(4),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 0,
+            touched: false,
+            git: GitSummary {
+                primary_repo_path: Some("/remote-home/u/repo".into()),
+                worktree_name: Some("rem-slug".into()),
+                is_auto_worktree: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        r_rep.sessions.insert(s_remote.id.clone(), s_remote.clone());
+        r_view.home_dir = Some(PathBuf::from("/remote-home/u"));
+        r_view.viewed_chat = crate::state::view::ViewedChat::Session(s_remote.id.clone());
+        let rem_screen = draw_full(120, 24, &r_rep, &r_view);
+        assert!(rem_screen.contains("new chat"));
+        assert!(rem_screen.contains("PROJ  ~/repo"));
+        assert!(rem_screen.contains("WT    ⎇ rem-slug"));
+    }
+
+    #[test]
+    fn overview_narrow_proj_truncation_and_tiny_wt_width() {
+        use agy_protocol::session::{LifecycleState, PlanStep, SessionDetailEnvelope, SessionId, SessionPhase, SessionSummaryLite};
+        use std::path::PathBuf;
+
+        let th = test_theme();
+        let home = PathBuf::from("/home/u");
+        let long_proj = "/home/u/very/deep/nested/workspace/my-project-name";
+        let s_long = SessionSummaryLite {
+            id: SessionId::from("s-long"),
+            title: "Long".into(),
+            cwd: long_proj.into(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(1),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 1,
+            touched: true,
+            ..Default::default()
+        };
+        let mut long_rep = ReplicaStore::default();
+        long_rep.sessions.insert(s_long.id.clone(), s_long.clone());
+        long_rep.active_detail = Some(SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            summary: s_long.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary {
+                topic: Some("refactor".into()),
+                ask: Some("trim path".into()),
+                steps: vec![PlanStep {
+                    text: "Check plan fits".into(),
+                    status: "active".into(),
+                }],
+                ..Default::default()
+            },
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        });
+        let mut long_view = ClientViewState::new(long_proj.into(), Some(home));
+        long_view.viewed_chat = crate::state::view::ViewedChat::Session(s_long.id.clone());
+        let mut hit_map = UiHitMap::default();
+        let mut narrow_term = Terminal::new(TestBackend::new(32, 18)).unwrap();
+        narrow_term
+            .draw(|f| {
+                let _ = render_margin_body(
+                    f,
+                    Rect::new(0, 0, 32, 18),
+                    &long_rep,
+                    &long_view,
+                    &AppModal::None,
+                    &th,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+        let narrow_rows = buffer_rows(&narrow_term);
+        let proj_rows: Vec<&String> = narrow_rows.iter().filter(|l| l.starts_with("PROJ")).collect();
+        assert_eq!(proj_rows.len(), 1);
+        assert!(proj_rows[0].contains('…') && proj_rows[0].contains("my-project-name"));
+        assert!(narrow_rows.iter().any(|l| l.contains("Check plan fits")));
+
+        let tiny_ws = WorkspaceDisplayInfo {
+            project_path: Some("~/very-long-repo".into()),
+            worktree: Some("feat-tiny".into()),
+            is_home: false,
+            is_new_chat: false,
+        };
+        let tiny_rows = build_canvas_workspace_rows(&tiny_ws, 7, &th);
+        for row in &tiny_rows {
+            assert!(line_plain_text(row).width() <= 7);
+        }
+        let wt_line = line_plain_text(&tiny_rows[1]);
+        assert!(!wt_line.contains('⎇'));
+    }
+
+    #[test]
+    fn overview_draft_and_hidden_fallback() {
+        use agy_protocol::session::PermissionMode;
+        use std::path::PathBuf;
+
+        let th = test_theme();
+        let home = PathBuf::from("/home/u");
+        let empty_rep = ReplicaStore::default();
+        let mut d_view = ClientViewState::new("/home/u".into(), Some(home.clone()));
+        d_view.show_right_dock = true;
+        d_view.right_dock_mode = RightDockMode::Margin;
+
+        let draw_full = |w: u16, h: u16, v: &ClientViewState| -> String {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| {
+                let _ = crate::ui::render(f, &empty_rep, v, &AppModal::None, &th, 1_000);
+            })
+            .unwrap();
+            buffer_rows(&t).join("\n")
+        };
+
+        assert!(draw_full(120, 24, &d_view).contains("Working in ~"));
+
+        let open_draft = |v: &mut ClientViewState, cwd: &str, slug: Option<&str>| {
+            v.open_draft_chat(
+                crate::state::view::DraftSession {
+                    cwd: cwd.into(),
+                    auto_worktree_slug: slug.map(str::to_string),
+                    model_id: None,
+                    desired_effort: None,
+                    mode: PermissionMode::Default,
+                    poteto_mode: false,
+                    home_guard_approved: false,
+                    submission_id: None,
+                },
+                false,
+            );
+        };
+
+        open_draft(&mut d_view, "/home/u/repo", None);
+        let d_plain = draw_full(120, 24, &d_view);
+        assert!(d_plain.contains("SESS  new chat"));
+        assert!(d_plain.contains("PROJ  ~/repo"));
+        assert!(!d_plain.contains("New chat ·"));
+
+        open_draft(&mut d_view, "/home/u/repo", Some("feat-new"));
+        let d_slug = draw_full(120, 24, &d_view);
+        assert!(d_slug.contains("SESS  new chat"));
+        assert!(d_slug.contains("PROJ  ~/repo"));
+        assert!(d_slug.contains("WT    ⎇ feat-new"));
+        assert!(!d_slug.contains("New chat ·"));
+
+        open_draft(&mut d_view, "/home/u/repo/.worktrees/in-wt", None);
+        let d_in_wt = draw_full(120, 24, &d_view);
+        assert!(d_in_wt.contains("PROJ  ~/repo"));
+        assert!(d_in_wt.contains("WT    ⎇ in-wt"));
+
+        open_draft(&mut d_view, "/home/u", None);
+        let d_home = draw_full(120, 24, &d_view);
+        assert!(d_home.contains("SESS  new chat"));
+        assert!(d_home.contains("~ (no project rules)"));
+        assert!(!d_home.contains("Working in ~"));
+
+        open_draft(&mut d_view, "/home/u/repo", Some("feat-new"));
+        assert!(draw_full(120, 7, &d_view).contains("New chat · ~/repo  ⎇ feat-new"));
+
+        d_view.show_right_dock = false;
+        assert!(draw_full(120, 24, &d_view).contains("New chat · ~/repo  ⎇ feat-new"));
+
+        d_view.show_right_dock = true;
+        d_view.right_dock_mode = RightDockMode::History;
+        assert!(draw_full(120, 24, &d_view).contains("New chat · ~/repo  ⎇ feat-new"));
+
+        d_view.right_dock_mode = RightDockMode::Btw;
+        assert!(draw_full(120, 24, &d_view).contains("New chat · ~/repo  ⎇ feat-new"));
+
+        d_view.right_dock_mode = RightDockMode::Margin;
+        assert!(draw_full(76, 24, &d_view).contains("New chat · ~/repo  ⎇ feat-new"));
+
+        open_draft(&mut d_view, "/home/u", None);
+        d_view.show_right_dock = false;
+        assert!(draw_full(120, 24, &d_view).contains("Working in ~"));
+    }
+
+    #[test]
+    fn board_margin_peek_renders_workspace_with_modal_bg() {
+        use agy_protocol::session::{GitSummary, LifecycleState, SessionId, SessionPhase, SessionSummaryLite};
+        use std::path::PathBuf;
+
+        let th = test_theme();
+        let s = SessionSummaryLite {
+            id: SessionId::from("s-peek"),
+            title: "Peek".into(),
+            cwd: "/home/u/repo/.worktrees/feat-modal".into(),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(1),
+                parked: false,
+            },
+            phase: SessionPhase::Idle,
+            message_count: 1,
+            touched: true,
+            git: GitSummary {
+                primary_repo_path: Some("/home/u/repo".into()),
+                worktree_name: Some("feat-modal".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut replica = ReplicaStore::default();
+        replica.sessions.insert(s.id.clone(), s.clone());
+        replica.margin_cache.insert(
+            s.id.clone(),
+            (
+                1,
+                MarginSummary {
+                    topic: Some("peek".into()),
+                    ask: Some("check bg".into()),
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut view = ClientViewState::new("/home/u/repo".into(), Some(PathBuf::from("/home/u")));
+        view.is_remote = true;
+        view.fullscreen_board = true;
+        view.board_margin_peek_open = true;
+        view.board_cursor_id = Some(s.id.clone());
+
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| {
+            let _ = crate::ui::render(f, &replica, &view, &AppModal::None, &th, 1_000);
+        })
+        .unwrap();
+        let rows = buffer_rows(&term);
+        let expected_bg = th.modal_style().bg.unwrap();
+        let buf = term.backend().buffer();
+        for needle in ["PROJ  ~/repo", "WT    ⎇ feat-modal"] {
+            let y = rows.iter().position(|r| r.contains(needle)).unwrap() as u16;
+            let row_start = rows[y as usize].find(needle).unwrap();
+            let col_x = rows[y as usize][..row_start].width() as u16;
+            assert_eq!(buf[(col_x, y)].bg, expected_bg);
+            assert_eq!(buf[(col_x + 6, y)].bg, expected_bg);
+        }
     }
 }

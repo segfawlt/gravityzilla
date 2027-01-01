@@ -506,7 +506,7 @@ impl AppContext {
         let mut orphan_pids = Vec::new();
         let mut gw_anchors = Vec::new();
         let mut runtime_map = BTreeMap::new();
-        let mut boot_meta_dirty = false;
+        let mut boot_meta_dirty = meta_state.flush_pending;
         let mut boot_failed_blockers = Vec::new();
 
         let home_boot = std::env::var_os("HOME").map(PathBuf::from);

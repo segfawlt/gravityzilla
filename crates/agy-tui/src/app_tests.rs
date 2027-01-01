@@ -6107,7 +6107,9 @@ fn draft_chat_stays_local_across_sse_and_bootstrap_and_supports_pre_send_control
     let screen: String = (0..buf.area.height)
         .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
         .collect();
-    assert!(screen.contains("(worktree feat-x)"));
+    assert!(screen.contains("WT    ⎇ feat-x"));
+    assert!(screen.contains("SESS  new chat"));
+    assert!(!screen.contains("(worktree feat-x)"));
     let footer: String = (center.x..center.x + center.width)
         .map(|x| buf[(x, center.y + center.height - 1)].symbol())
         .collect();

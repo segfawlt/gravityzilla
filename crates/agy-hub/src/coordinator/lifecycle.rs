@@ -47,6 +47,30 @@ async fn git_output_with_timeout(repo_cwd: &Path, args: &[&str]) -> Option<std::
         .ok()
 }
 
+fn backfill_missing_git_metadata(entry_git: &mut GitSummary, candidate: &GitSummary) -> bool {
+    if entry_git.worktree_name.is_some() || entry_git.primary_repo_path.is_some() {
+        return false;
+    }
+    let mut changed = false;
+    if entry_git.primary_repo_path != candidate.primary_repo_path {
+        entry_git.primary_repo_path = candidate.primary_repo_path.clone();
+        changed = true;
+    }
+    if entry_git.worktree_name != candidate.worktree_name {
+        entry_git.worktree_name = candidate.worktree_name.clone();
+        changed = true;
+    }
+    if entry_git.worktree_path.is_none() && candidate.worktree_path.is_some() {
+        entry_git.worktree_path = candidate.worktree_path.clone();
+        changed = true;
+    }
+    if candidate.branch.is_some() && entry_git.branch != candidate.branch {
+        entry_git.branch = candidate.branch.clone();
+        changed = true;
+    }
+    changed
+}
+
 fn ensure_worktrees_excluded(git_common_dir: &Path) {
     let info_dir = git_common_dir.join("info");
     if fs::create_dir_all(&info_dir).is_err() {
@@ -294,6 +318,16 @@ impl AppContext {
             }
         }
 
+        let git_seed = GitSummary {
+            branch: req.auto_worktree_slug.clone(),
+            is_auto_worktree: req.auto_worktree_slug.is_some(),
+            worktree_path,
+            worktree_name: req.auto_worktree_slug.clone(),
+            ..Default::default()
+        };
+        let resolved_git =
+            agy_protocol::git::git_summary_for_cwd(Path::new(&final_cwd), Some(&git_seed));
+
         let initial_prompt = req.initial_prompt;
         let pre_tree_opt = if initial_prompt.is_some() {
             Some(self.snapshot_store.capture_tree(Path::new(&final_cwd)).await)
@@ -389,12 +423,7 @@ impl AppContext {
                     context_tokens: 0,
                     max_context_tokens: 350_000,
                     compacted_through_msg_id: None,
-                    git: GitSummary {
-                        branch: req.auto_worktree_slug.clone(),
-                        is_auto_worktree: req.auto_worktree_slug.is_some(),
-                        worktree_path,
-                        ..Default::default()
-                    },
+                    git: resolved_git.clone(),
                     margin_preview: MarginPreview::default(),
                     last_message_preview: None,
                     provider: model.provider,
@@ -556,12 +585,7 @@ impl AppContext {
                 queued_switch: None,
                 context_tokens: 0,
                 max_context_tokens: 350_000,
-                git: GitSummary {
-                    branch: req.auto_worktree_slug.clone(),
-                    is_auto_worktree: req.auto_worktree_slug.is_some(),
-                    worktree_path,
-                    ..Default::default()
-                },
+                git: resolved_git,
                 margin_preview: MarginPreview::default(),
                 last_message_preview,
                 provider: model.provider,
@@ -941,6 +965,10 @@ impl AppContext {
                 })?;
 
         self.transcript_store.evict_cached(&sid);
+        let refreshed_git = agy_protocol::git::git_summary_for_cwd(
+            Path::new(&persisted_meta.summary.cwd),
+            Some(&persisted_meta.summary.git),
+        );
         let now = now_ms();
         let (summary, persisted) = {
             let mut meta = self.meta_store.write();
@@ -962,6 +990,7 @@ impl AppContext {
                 .cloned()
                 .collect();
             let mut entry = SessionMetaEntry::from_persisted(persisted_meta);
+            entry.git = refreshed_git;
             if let Some(n) = entry
                 .id
                 .as_str()
@@ -1414,6 +1443,17 @@ impl AppContext {
         }
 
         let final_cwd = canon_cwd.display().to_string();
+        let resolved_git = agy_protocol::git::git_summary_for_cwd(Path::new(&final_cwd), None);
+        let existing_cwd = self
+            .meta_store
+            .read()
+            .sessions
+            .get(&target_sid)
+            .map(|e| e.cwd.clone());
+        let existing_backfill_git = existing_cwd
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| agy_protocol::git::git_summary_for_cwd(Path::new(c), None));
         let (summary, persisted, catalog_to_persist, lost_race) = {
             let mut meta = self.meta_store.write();
             if let Some(winner_sid) = meta.resolve_session_id(trimmed_acp)
@@ -1482,6 +1522,11 @@ impl AppContext {
                     if imported_last_preview.is_some() {
                         entry.last_message_preview = imported_last_preview.clone();
                     }
+                    if existing_cwd.as_deref() == Some(entry.cwd.as_str())
+                        && let Some(ref candidate) = existing_backfill_git
+                    {
+                        backfill_missing_git_metadata(&mut entry.git, candidate);
+                    }
                     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
                         let pstack_dir = self.effective_pstack_home(&home);
                         entry.poteto_mode = agy_core::pstack::read_session_poteto_mode_at(
@@ -1545,6 +1590,7 @@ impl AppContext {
                         mode,
                         context_tokens: snapshot.context_tokens.unwrap_or(0),
                         max_context_tokens: snapshot.max_context_tokens.unwrap_or(350_000),
+                        git: resolved_git,
                         last_message_preview: imported_last_preview,
                         provider: ProviderKind::AntigravityAcp,
                         provider_slug: Some("antigravity".into()),
@@ -1734,6 +1780,17 @@ impl AppContext {
             emitted_msgs.push(ph.clone());
         }
         emitted_msgs.extend(new_msgs.iter().cloned());
+        let resolved_git = agy_protocol::git::git_summary_for_cwd(Path::new(&resolved_cwd), None);
+        let existing_cwd = self
+            .meta_store
+            .read()
+            .sessions
+            .get(&target_sid)
+            .map(|e| e.cwd.clone());
+        let existing_backfill_git = existing_cwd
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| agy_protocol::git::git_summary_for_cwd(Path::new(c), None));
 
         let (summary, persisted, save_bindings) = {
             let mut meta = self.meta_store.write();
@@ -1757,6 +1814,13 @@ impl AppContext {
                             .find(|m| !m.text.is_empty())
                             .map(|m| m.text.clone())
                             .or_else(|| entry.last_message_preview.clone());
+                    }
+                    if existing_cwd.as_deref() == Some(entry.cwd.as_str())
+                        && let Some(ref candidate) = existing_backfill_git
+                        && backfill_missing_git_metadata(&mut entry.git, candidate)
+                    {
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
                     }
                 }
                 for m in &emitted_msgs {
@@ -1824,6 +1888,7 @@ impl AppContext {
                     desired_effort: EffortLevel::Medium,
                     effective_effort: EffortLevel::Medium,
                     mode: PermissionMode::Default,
+                    git: resolved_git,
                     last_message_preview: last_preview,
                     provider: ProviderKind::GeminiWebTasks,
                     provider_slug: Some("gemini-web".into()),

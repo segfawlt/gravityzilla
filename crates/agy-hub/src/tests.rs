@@ -7077,3 +7077,157 @@ async fn removed_session_readers_and_late_appends_preserve_disk_transcript() {
 
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn manual_linked_worktree_and_legacy_meta_populate_git_summary() {
+    let paths = temp_paths("manual-wt-git");
+    let root = paths.runtime_dir.parent().unwrap().to_path_buf();
+    let repo = root.join("repo");
+    let ext_wt = root.join("repo-manual-wt");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git must be installed for worktree test");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "init"]);
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/manual",
+            ext_wt.to_str().unwrap(),
+        ],
+    );
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+
+    let created = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: ext_wt.display().to_string(),
+                title: Some("Manual WT".into()),
+                auto_worktree_slug: None,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    assert_eq!(
+        created.git.primary_repo_path.as_deref(),
+        Some(canon_repo.as_str())
+    );
+    assert_eq!(created.git.worktree_name.as_deref(), Some("repo-manual-wt"));
+    assert_eq!(created.git.branch.as_deref(), Some("feat/manual"));
+    assert!(!created.git.is_auto_worktree);
+
+    // Legacy persisted meta without primary_repo_path/worktree_name gets backfilled on boot.
+    let legacy = crate::store::meta_store::PersistedMetaFile {
+        version: 1,
+        next_id: 10,
+        sessions: vec![crate::store::meta_store::PersistedSessionMeta {
+            summary: agy_protocol::session::SessionSummaryLite {
+                id: SessionId::from("sess-legacy-wt"),
+                title: "Legacy WT".into(),
+                cwd: ext_wt.display().to_string(),
+                lifecycle: agy_protocol::session::LifecycleState::Active {
+                    slot_number: Some(2),
+                    parked: false,
+                },
+                git: agy_protocol::session::GitSummary::default(),
+                ..Default::default()
+            },
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            external_run_anchor: None,
+            active_worker_pid: None,
+            quota_wait: None,
+        }],
+    };
+    let restored = crate::store::meta_store::MetaState::from_persisted_file(
+        1,
+        legacy,
+        agy_core::server_config::PiAgyConfig::default(),
+        1_000,
+    );
+    let legacy_entry = &restored.sessions[&SessionId::from("sess-legacy-wt")];
+    assert_eq!(
+        legacy_entry.git.primary_repo_path.as_deref(),
+        Some(canon_repo.as_str())
+    );
+    assert_eq!(
+        legacy_entry.git.worktree_name.as_deref(),
+        Some("repo-manual-wt")
+    );
+    assert_eq!(legacy_entry.git.branch.as_deref(), Some("feat/manual"));
+    assert!(restored.flush_pending, "boot backfill must mark meta dirty for persistence");
+
+    let repo_a = root.join("repo-a");
+    fs::create_dir_all(&repo_a).unwrap();
+    run_git(&repo_a, &["init", "-b", "main"]);
+    let web_sid = SessionId::from("sess-web-a");
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.insert_session(crate::store::meta_store::SessionMetaEntry {
+            id: web_sid.clone(),
+            rev: 1,
+            title: "Web A".into(),
+            repo_group: "repo-a".into(),
+            cwd: repo_a.display().to_string(),
+            provider: agy_protocol::session::ProviderKind::GeminiWebTasks,
+            provider_slug: Some("gemini-web".into()),
+            git: agy_protocol::session::GitSummary::default(),
+            ..Default::default()
+        });
+    }
+    ctx.coordinator.with_chat_bindings_mut(|bindings| {
+        bindings.insert(
+            web_sid.0.clone(),
+            crate::providers::gemini_web::GwChatBinding {
+                session_id: web_sid.0.clone(),
+                gw_session_id: "gw-a".into(),
+                active_cid: Some("cid-a".into()),
+                last_request_id: None,
+                synced_message_count: 0,
+                account: None,
+            },
+        );
+    });
+    let opened_mismatch = ctx
+        .open_web_chat_op(agy_protocol::wire::OpenWebChatRequest {
+            cid: "cid-a".into(),
+            cwd: ext_wt.display().to_string(),
+            account: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened_mismatch.git.primary_repo_path, None);
+    assert_eq!(opened_mismatch.git.worktree_name, None);
+    assert_eq!(opened_mismatch.git.branch.as_deref(), Some("main"));
+    assert!(opened_mismatch.rev >= 2, "git backfill must bump rev");
+
+    let _ = fs::remove_dir_all(&root);
+}

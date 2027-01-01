@@ -2582,3 +2582,137 @@ async fn delete_trash_undo_and_permanent_delete_end_to_end() {
     sse_task.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn linked_worktree_git_summary_and_overview_display_end_to_end() {
+    let base = TempBase::new("wt-overview-e2e");
+    let repo = base.0.join("repo");
+    let ext_wt = base.0.join("repo-wt-e2e");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git must be installed for live worktree E2E");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "init"]);
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/e2e-wt",
+            ext_wt.to_str().unwrap(),
+        ],
+    );
+
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let mut app = App::new(ext_wt.display().to_string());
+    app.view.home_dir = Some(base.0.clone());
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let _ = app.apply_bootstrap(boot);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    let created = client
+        .create_session(&CreateSessionRequest {
+            cwd: ext_wt.display().to_string(),
+            title: Some("WT Live".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    assert_eq!(
+        created.git.primary_repo_path.as_deref(),
+        Some(canon_repo.as_str())
+    );
+    assert_eq!(created.git.worktree_name.as_deref(), Some("repo-wt-e2e"));
+    assert_eq!(created.git.branch.as_deref(), Some("feat/e2e-wt"));
+
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.git.worktree_name.as_deref() == Some("repo-wt-e2e"))
+    })
+    .await;
+
+    let (code, body) = http_tcp(
+        srv.remote_addr,
+        Method::GET,
+        "/v1/bootstrap",
+        None,
+        &[("Tailscale-User-Login", "segfawlt@github")],
+    )
+    .await;
+    assert_eq!(code, 200);
+    let remote_boot: BootstrapResponse = serde_json::from_str(&body).unwrap();
+    let remote_sess = remote_boot
+        .sessions
+        .iter()
+        .find(|s| s.id == created.id)
+        .expect("remote bootstrap must contain created session");
+    assert_eq!(
+        remote_sess.git.primary_repo_path.as_deref(),
+        Some(canon_repo.as_str())
+    );
+    assert_eq!(remote_sess.git.worktree_name.as_deref(), Some("repo-wt-e2e"));
+    assert_eq!(remote_sess.git.branch.as_deref(), Some("feat/e2e-wt"));
+
+    app.view.viewed_chat = agy_tui::state::view::ViewedChat::Session(created.id.clone());
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = agy_tui::state::view::RightDockMode::Margin;
+    let th = test_theme();
+    let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &AppModal::None, &th, 1_000);
+    })
+    .unwrap();
+    let ov_txt = screen_text(&term);
+    assert!(ov_txt.contains("PROJ  ~/repo"));
+    assert!(ov_txt.contains("WT    ⎇ repo-wt-e2e"));
+    assert!(ov_txt.contains("new chat"));
+    assert!(!ov_txt.contains("New chat ·"));
+
+    app.view.right_dock_mode = agy_tui::state::view::RightDockMode::History;
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &AppModal::None, &th, 1_000);
+    })
+    .unwrap();
+    let hist_txt = screen_text(&term);
+    assert!(hist_txt.contains("New chat · ~/repo  ⎇ repo-wt-e2e"));
+
+    app.view.right_dock_mode = agy_tui::state::view::RightDockMode::Margin;
+    let mut narrow = Terminal::new(TestBackend::new(76, 24)).unwrap();
+    narrow
+        .draw(|f| {
+            let _ = ui::render(f, &app.replica, &app.view, &AppModal::None, &th, 1_000);
+        })
+        .unwrap();
+    let narrow_txt = screen_text(&narrow);
+    assert!(narrow_txt.contains("New chat · ~/repo  ⎇ repo-wt-e2e"));
+
+    sse_task.abort();
+    srv.shutdown().await;
+}

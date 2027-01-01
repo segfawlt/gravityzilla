@@ -23,7 +23,8 @@ use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::ui::margin_dock::render_pinned_quota_hud;
 use crate::queries::catalog::session_supports_reasoning;
 use crate::queries::sessions::{
-    active_messages, active_summary, is_active_cwd_home, is_detail_open, shortcuts_visible,
+    active_messages, active_summary, is_detail_open, resolve_active_workspace_display,
+    shortcuts_visible,
 };
 use crate::queries::used::unique_used_files_by_basename;
 use crate::ui::{
@@ -1406,6 +1407,7 @@ pub fn render_center_chat(
     th: &ThemeStyles,
     now_ms: u64,
     include_inline_quota_footer: bool,
+    overview_visible: bool,
     hit_map: &mut UiHitMap,
 ) -> Option<usize> {
     if area.height < 6 || area.width < 4 {
@@ -1540,44 +1542,37 @@ pub fn render_center_chat(
             details_toggle: None,
             links: Vec::new(),
         });
-    } else if msgs.is_empty() && is_active_cwd_home(replica, view) {
-        let hint = if show_keys {
-            "   Working in ~ (no project rules loaded) · Press Alt+O or type /folder to pick a project folder"
+    } else if msgs.is_empty() && !overview_visible {
+        let ws = resolve_active_workspace_display(replica, view);
+        let hint = if ws.is_home {
+            if show_keys {
+                "   Working in ~ (no project rules loaded) · Press Alt+O or type /folder to pick a project folder".to_string()
+            } else {
+                "   Working in ~ (no project rules loaded) · Type /folder to pick a project folder".to_string()
+            }
+        } else if ws.is_new_chat {
+            let folder = ws.project_path.as_deref().unwrap_or("(unknown folder)");
+            if let Some(ref wt) = ws.worktree {
+                format!("   New chat · {folder}  ⎇ {wt} · Send a message to start")
+            } else {
+                format!("   New chat · {folder} · Send a message to start")
+            }
         } else {
-            "   Working in ~ (no project rules loaded) · Type /folder to pick a project folder"
+            String::new()
         };
-        let clipped = trunc_to_width(hint, t_w);
-        rows.push(RenderedTranscriptRow {
-            line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
-            plain: clipped,
-            copy_code_payload: None,
-            copy_col_start: 0,
-            copy_width: 0,
-            copy_block_id: String::new(),
-            details_toggle: None,
-            links: Vec::new(),
-        });
-    } else if let Some(draft) = view.draft() {
-        let folder = agy_protocol::wire::format_display_path(
-            &draft.cwd,
-            view.home_dir.as_deref(),
-        );
-        let hint = if let Some(ref slug) = draft.auto_worktree_slug {
-            format!("   New chat in {folder} (worktree {slug}) · Send a message to start")
-        } else {
-            format!("   New chat in {folder} · Send a message to start")
-        };
-        let clipped = trunc_to_width(&strip_ansi_and_controls(&hint), t_w);
-        rows.push(RenderedTranscriptRow {
-            line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
-            plain: clipped,
-            copy_code_payload: None,
-            copy_col_start: 0,
-            copy_width: 0,
-            copy_block_id: String::new(),
-            details_toggle: None,
-            links: Vec::new(),
-        });
+        if !hint.is_empty() {
+            let clipped = trunc_to_width(&strip_ansi_and_controls(&hint), t_w);
+            rows.push(RenderedTranscriptRow {
+                line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
+                plain: clipped,
+                copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
+                copy_block_id: String::new(),
+                details_toggle: None,
+                links: Vec::new(),
+            });
+        }
     }
 
     let sid = view
