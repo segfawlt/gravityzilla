@@ -5671,8 +5671,11 @@ fn alt_u_undo_redo_leader_and_reverted_chip_behave_like_opencode() {
             banner: "Reverted turn · 2 files restored (/redo to restore)".into(),
         },
     );
-    assert_eq!(app.view.composer_editor.text, "fix this query");
-    assert_eq!(app.view.composer_editor.cursor, "fix this query".len());
+    assert_eq!(app.view.composer_editor.text, "[Image 1] fix this query");
+    assert_eq!(
+        app.view.composer_editor.cursor,
+        "[Image 1] fix this query".len()
+    );
     assert_eq!(app.view.composer_editor.history_idx, None);
     assert_eq!(
         app.view.composer_editor.vim_mode(),
@@ -6133,7 +6136,7 @@ fn draft_chat_stays_local_across_sse_and_bootstrap_and_supports_pre_send_control
     let p = req.initial_prompt.unwrap();
     app.restore_failed_draft_send(*snap, p.text, p.attachments);
     assert!(!app.view.draft().unwrap().is_submitting());
-    assert_eq!(app.view.composer_editor.text, "hello worktree");
+    assert_eq!(app.view.composer_editor.text, "[Image 1] hello worktree");
     assert_eq!(app.view.queued_attachments.len(), 1);
 
     // Slash prompt senders (/attach send, /swarm) work from Draft too.
@@ -13421,8 +13424,14 @@ fn queue_up_leader_slash_btw_merge_and_preview_chips() {
             banner: "Popped queued prompt to composer".into(),
         },
     );
-    assert_eq!(app.view.composer_editor.text, "popped text\nmy draft");
-    assert_eq!(app.view.composer_editor.cursor, "popped text".len());
+    assert_eq!(
+        app.view.composer_editor.text,
+        "[Image 2] popped text\n[Image 1] my draft"
+    );
+    assert_eq!(
+        app.view.composer_editor.cursor,
+        "[Image 2] popped text".len()
+    );
     assert_eq!(app.view.queued_attachments.len(), 2);
     assert_eq!(app.view.queued_attachments[0].filename, "queued.png");
     assert_eq!(app.view.queued_attachments[1].filename, "draft.png");
@@ -13747,4 +13756,277 @@ fn toast_inbox_jk_navigates_permission_actions_and_leader_ad_not_hijacked() {
     );
     assert!(ld.is_empty());
     assert!(matches!(app.modal, AppModal::ConfirmDelete { .. }));
+}
+
+#[test]
+fn atomic_attachment_tokens_summary_bar_undo_submit_slash_and_view_delete() {
+    let s1 = sample_session("s1", 1, "Main");
+    let s2 = sample_session("s2", 2, "Other");
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    let img = |name: &str, data: &str| AttachmentPayload {
+        filename: name.into(),
+        mime_type: "image/png".into(),
+        base64_data: data.into(),
+    };
+    let pdf = |name: &str, data: &str| AttachmentPayload {
+        filename: name.into(),
+        mime_type: "application/pdf".into(),
+        base64_data: data.into(),
+    };
+
+    // 1. Insert 2 attachments via paste queueing; verify inline tokens + rendered summary chip.
+    crate::input::paste::queue_media_attachments(
+        &mut app,
+        vec![img("shot.png", "AAAA"), pdf("spec.pdf", "BBBB")],
+    );
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [PDF 2]");
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    assert_eq!(
+        app.view.composer_editor.cursor,
+        app.view.composer_editor.text.len()
+    );
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(screen.contains("[Image 1] [PDF 2]"), "expected inline tokens");
+    assert!(
+        screen.contains("[2 attached · 1: shot.png, 2: spec.pdf]"),
+        "expected filename summary bar, got:\n{screen}"
+    );
+
+    // 2. Single Backspace immediately after paste deletes the entire [PDF 2] token and syncs summary.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), 1_010);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] ");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.queued_attachments[0].filename, "shot.png");
+
+    // 3. Undo via Vim Normal 'u' restores [PDF 2] and its payload; Ctrl+R re-deletes it.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_020);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_030);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [PDF 2]");
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        1_040,
+    );
+    assert_eq!(app.view.composer_editor.text, "[Image 1] ");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+
+    // Restore [PDF 2] and delete #1; verify #2 keeps label #2 and 4-item cap counts active only.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_050);
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    let _ = app.view.remove_active_attachment_at(0);
+    assert_eq!(app.view.composer_editor.text, "[PDF 2]");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.queued_attachments[0].filename, "spec.pdf");
+    crate::input::paste::queue_media_attachments(
+        &mut app,
+        vec![
+            img("a.png", "1"),
+            img("b.png", "2"),
+            img("c.png", "3"),
+        ],
+    );
+    assert_eq!(app.view.queued_attachments.len(), 4);
+    assert_eq!(app.view.composer_editor.text, "[PDF 2] [Image 3] [Image 4] [Image 5]");
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("extra.png", "4")]);
+    assert_eq!(app.view.queued_attachments.len(), 4);
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Error: Maximum 4 attachments queued.")
+    );
+
+    // 4. Token-only Enter submits text == "" and leading-token Enter strips prefix.
+    app.view.clear_composer_attachments();
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("only.png", "AA")]);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_100);
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text.is_empty() && req.attachments.len() == 1 && req.attachments[0].filename == "only.png"
+    ));
+
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("lead.png", "BB")]);
+    app.view.composer_editor.insert_str(" explain this");
+    let cmds2 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_110);
+    assert!(matches!(
+        cmds2.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text == "explain this" && req.attachments.len() == 1
+    ));
+
+    // 5. Mid-sentence tokens renumber to 1..=N in payload order.
+    crate::input::paste::queue_media_attachments(
+        &mut app,
+        vec![img("one.png", "1"), img("two.png", "2"), img("three.png", "3")],
+    );
+    let _ = app.view.remove_active_attachment_at(0);
+    app.view.composer_editor.set_text("compare [Image 2] and [Image 3]");
+    app.view.sync_attachments_from_composer();
+    let cmds3 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_120);
+    assert!(matches!(
+        cmds3.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text == "compare [Image 1] and [Image 2]"
+                && req.attachments.len() == 2
+                && req.attachments[0].filename == "two.png"
+                && req.attachments[1].filename == "three.png"
+    ));
+
+    // 6. Leading token + /view opens AttachmentPreview without losing token; 'd' removes it.
+    crate::input::paste::queue_media_attachments(
+        &mut app,
+        vec![img("view1.png", "1"), pdf("view2.pdf", "2")],
+    );
+    app.view.composer_editor.insert_str(" /view");
+    let view_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_130);
+    assert!(view_cmds.is_empty());
+    assert!(matches!(app.modal, AppModal::AttachmentPreview { idx: 1 }));
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [PDF 2] ");
+    assert_eq!(app.view.queued_attachments.len(), 2);
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), 1_140);
+    assert!(matches!(app.modal, AppModal::AttachmentPreview { idx: 0 }));
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.queued_attachments[0].filename, "view1.png");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), 1_150);
+    assert!(!app.modal.is_open());
+    assert!(app.view.queued_attachments.is_empty());
+    assert_eq!(app.view.composer_editor.text.trim(), "");
+
+    // 7. Leading token + /attach send sends attachments cleanly (doesn't wipe before reading).
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("send.png", "SS")]);
+    app.view.composer_editor.insert_str(" /attach send ship it");
+    let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_160);
+    assert!(matches!(
+        send_cmds.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text == "ship it"
+                && req.attachments.len() == 1
+                && req.attachments[0].filename == "send.png"
+    ));
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+
+    // 8. Session switching isolates both tokens and attachment_pool_drafts.
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("s1.png", "S1")]);
+    app.view.composer_editor.insert_str(" note");
+    let _ = app.select_viewed_session(&s2.id, 1_170);
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+    assert!(app.view.attachment_pool.entries.is_empty());
+    let _ = app.select_viewed_session(&s1.id, 1_180);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] note");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.queued_attachments[0].filename, "s1.png");
+    assert_eq!(app.view.attachment_pool.entries.len(), 1);
+}
+
+#[test]
+fn atomic_attachment_review_regressions_undo_clear_submitting_draft_id_and_mods() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1.clone()]);
+    let img = |name: &str, data: &str| AttachmentPayload {
+        filename: name.into(),
+        mime_type: "image/png".into(),
+        base64_data: data.into(),
+    };
+
+    // Ctrl+C clears tokens/summary, and Vim u restores both token text and payloads.
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("a.png", "A"), img("b.png", "B")]);
+    app.view.composer_editor.insert_str(" keep");
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [Image 2] keep");
+    let c = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 100);
+    assert!(c.is_empty());
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 110);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 120);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [Image 2] keep");
+    assert_eq!(app.view.queued_attachments.len(), 2);
+
+    // /attach clear also retains pool for Vim undo.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT), 130);
+    app.view.composer_editor.set_text("[Image 1] [Image 2] /attach clear");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 140);
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 150);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 160);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] [Image 2] /attach clear");
+    assert_eq!(app.view.queued_attachments.len(), 2);
+
+    // Literal "[Image 2]" typed in prose does not collide when minting next attachment ID.
+    app.view.reset_composer_attachments();
+    app.view.composer_editor.set_text("");
+    app.view.composer_editor.enter_insert_mode();
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("one.png", "1")]);
+    app.view.composer_editor.insert_str(" literal [Image 2] ");
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("two.png", "2")]);
+    assert!(
+        app.view.composer_editor.text.contains("[Image 3]"),
+        "expected non-colliding [Image 3], got {:?}",
+        app.view.composer_editor.text
+    );
+    assert_eq!(app.view.queued_attachments.len(), 2);
+
+    // Ctrl+Backspace / Alt+d inside /view do not delete previewed attachment.
+    app.modal = AppModal::AttachmentPreview { idx: 0 };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL), 170);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 180);
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    assert!(matches!(app.modal, AppModal::AttachmentPreview { idx: 0 }));
+    app.modal = AppModal::None;
+
+    // Leader 'a' preserves active attachment tokens instead of wiping them.
+    app.view.reset_composer_attachments();
+    app.view.composer_editor.set_text("");
+    app.view.composer_editor.enter_insert_mode();
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("keep.png", "K")]);
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 190);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] /attach ");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+
+    // History reuse clears attachment_pool so literal "[Image 1]" cannot bind old payload.
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages.push(agy_protocol::session::ChatMessage {
+            id: "u1".into(),
+            role: agy_protocol::session::MessageRole::User,
+            text: "old [Image 1] prompt".into(),
+            thought: None,
+            created_at_ms: 10,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+            telemetry: None,
+        });
+    }
+    crate::ui::history_dock::history_reuse_prompt(&mut app, 0);
+    assert_eq!(app.view.composer_editor.text, "old [Image 1] prompt");
+    assert!(app.view.attachment_pool.entries.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+
+    // Alt+Enter on [Image 1] /poteto-mode fix while Draft::is_submitting() keeps composer intact.
+    let _ = app.open_draft_session_in_cwd("/tmp/proj".into(), None, false);
+    if let Some(d) = app.view.draft_mut() {
+        d.submission_id = Some(42);
+    }
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("draft.png", "D")]);
+    app.view.composer_editor.insert_str(" /poteto-mode fix");
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 200);
+    assert!(cmds.is_empty());
+    assert_eq!(app.view.composer_editor.text, "[Image 1] /poteto-mode fix");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.status_banner.as_deref(), Some("Starting chat..."));
 }

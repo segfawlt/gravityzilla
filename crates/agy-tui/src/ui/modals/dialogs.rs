@@ -588,9 +588,18 @@ pub(super) fn render_attachment_preview_modal(
     let modal = centered_rect(area, 60, 48, 40, 9);
     let inner = render_rounded_modal_frame(frame, modal, "Attachment Preview", th, true);
     let mut lines = Vec::new();
-    if let Some(att) = view.queued_attachments.get(idx) {
-        lines.push(Line::from(format!("File: {}", att.filename)));
-        lines.push(Line::from(format!("MIME: {}", att.mime_type)));
+    let active = view.active_token_attachments();
+    if let Some(&(id, att)) = active.get(idx) {
+        lines.push(Line::from(format!(
+            "#{id} {} ({}/{})",
+            strip_ansi_and_controls(&att.filename),
+            idx + 1,
+            active.len()
+        )));
+        lines.push(Line::from(format!(
+            "MIME: {}",
+            strip_ansi_and_controls(&att.mime_type)
+        )));
         lines.push(Line::from(format!(
             "Size: {} b64 bytes",
             att.base64_data.len()
@@ -602,7 +611,7 @@ pub(super) fn render_attachment_preview_modal(
         )));
     }
     lines.push(Line::from(Span::styled(
-        "Esc close",
+        "j/k switch · d/Bksp remove · Esc close",
         th.modal_muted_style(),
     )));
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);

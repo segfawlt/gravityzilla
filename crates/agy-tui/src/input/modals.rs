@@ -1337,25 +1337,73 @@ pub(crate) fn handle_rename_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
 }
 
 pub(crate) fn handle_attachment_preview_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+    app.view.sync_attachments_from_composer();
     let len = app.view.queued_attachments.len();
-    let AppModal::AttachmentPreview { idx } = &mut app.modal else {
-        return Vec::new();
+    let cur_idx = match app.modal {
+        AppModal::AttachmentPreview { idx } => idx,
+        _ => return Vec::new(),
     };
+    let no_mod = !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+        KeyCode::Esc | KeyCode::Enter => {
             app.modal = AppModal::None;
         }
-        KeyCode::Char('j') | KeyCode::Down | KeyCode::Right => {
+        KeyCode::Char('q') if no_mod => {
+            app.modal = AppModal::None;
+        }
+        KeyCode::Backspace | KeyCode::Delete if no_mod => {
+            remove_previewed_attachment(app, cur_idx, len);
+        }
+        KeyCode::Char('d' | 'x') if no_mod => {
+            remove_previewed_attachment(app, cur_idx, len);
+        }
+        KeyCode::Down | KeyCode::Right => {
             if len > 0 {
-                *idx = (*idx + 1).min(len - 1);
+                app.modal = AppModal::AttachmentPreview {
+                    idx: (cur_idx + 1).min(len - 1),
+                };
             }
         }
-        KeyCode::Char('k') | KeyCode::Up | KeyCode::Left => {
-            *idx = idx.saturating_sub(1);
+        KeyCode::Char('j') if no_mod => {
+            if len > 0 {
+                app.modal = AppModal::AttachmentPreview {
+                    idx: (cur_idx + 1).min(len - 1),
+                };
+            }
+        }
+        KeyCode::Up | KeyCode::Left => {
+            app.modal = AppModal::AttachmentPreview {
+                idx: cur_idx.saturating_sub(1),
+            };
+        }
+        KeyCode::Char('k') if no_mod => {
+            app.modal = AppModal::AttachmentPreview {
+                idx: cur_idx.saturating_sub(1),
+            };
         }
         _ => {}
     }
     Vec::new()
+}
+
+fn remove_previewed_attachment(app: &mut App, cur_idx: usize, len: usize) {
+    if len == 0 {
+        app.modal = AppModal::None;
+        return;
+    }
+    let target = cur_idx.min(len - 1);
+    if let Some((_, removed)) = app.view.remove_active_attachment_at(target) {
+        app.view.status_banner = Some(format!("Removed {}.", removed.filename));
+    }
+    let next_len = app.view.queued_attachments.len();
+    app.modal = if next_len == 0 {
+        AppModal::None
+    } else {
+        AppModal::AttachmentPreview {
+            idx: target.min(next_len - 1),
+        }
+    };
 }
 
 pub(crate) fn handle_saved_sessions_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
@@ -1989,9 +2037,28 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         KeyCode::Char('v') => crate::input::slash::dispatch_slash_command(app, SlashCommand::View(None), now_ms),
         KeyCode::Char('a') => {
             app.set_focus(FocusPane::CenterComposer);
-            app.view.composer_editor.set_text("/attach ".to_string());
+            app.view.sync_attachments_from_composer();
+            let active_tokens: Vec<String> = if app.view.attachment_pool.entries.is_empty() {
+                Vec::new()
+            } else {
+                app.view
+                    .active_token_attachments()
+                    .into_iter()
+                    .map(|(id, att)| {
+                        crate::widgets::word_edit::format_attachment_token(&att.mime_type, id)
+                    })
+                    .collect()
+            };
+            let next = if active_tokens.is_empty() {
+                "/attach ".to_string()
+            } else {
+                format!("{} /attach ", active_tokens.join(" "))
+            };
+            app.view.composer_editor.push_undo();
+            app.view.composer_editor.set_text(next);
             app.view.composer_editor.cursor = app.view.composer_editor.text.len();
             app.view.composer_editor.enter_insert_mode();
+            app.view.sync_attachments_from_composer();
             Vec::new()
         }
         KeyCode::Char('d') => {

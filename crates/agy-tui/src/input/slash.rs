@@ -492,10 +492,19 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::Attach(attach) => match attach {
             AttachCmd::List => {
-                app.view.status_banner = Some(format!(
-                    "Queued attachments: {}",
-                    app.view.queued_attachments.len()
-                ));
+                app.view.sync_attachments_from_composer();
+                let active = app.view.active_token_attachments();
+                let msg = if active.is_empty() {
+                    "Queued attachments: 0".to_string()
+                } else {
+                    let list = active
+                        .iter()
+                        .map(|(id, a)| format!("{id}: {}", a.filename))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Queued attachments ({}): {list}", active.len())
+                };
+                app.view.status_banner = Some(msg);
                 Vec::new()
             }
             AttachCmd::Clipboard => crate::input::paste::read_clipboard_cmd(app, false, true),
@@ -509,23 +518,28 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 Vec::new()
             }
             AttachCmd::Clear => {
-                app.view.queued_attachments.clear();
+                app.view.clear_composer_attachments();
                 app.view.status_banner = Some("Cleared queued attachments.".to_string());
                 Vec::new()
             }
             AttachCmd::Remove(idx) => {
+                app.view.sync_attachments_from_composer();
                 if !app.view.queued_attachments.is_empty() {
                     let i = idx
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(app.view.queued_attachments.len() - 1)
                         .min(app.view.queued_attachments.len() - 1);
-                    app.view.queued_attachments.remove(i);
+                    if let Some((_, removed)) = app.view.remove_active_attachment_at(i) {
+                        app.view.status_banner = Some(format!("Removed {}.", removed.filename));
+                    }
                 }
                 Vec::new()
             }
             AttachCmd::Send { caption } => {
                 let attachments = if drains {
-                    std::mem::take(&mut app.view.queued_attachments)
+                    let taken = std::mem::take(&mut app.view.queued_attachments);
+                    app.view.reset_composer_attachments();
+                    taken
                 } else {
                     Vec::new()
                 };
@@ -584,6 +598,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             vec![HubCommand::CopyOsc52(payload)]
         }
         SlashCommand::View(idx) => {
+            app.view.sync_attachments_from_composer();
             let count = app.view.queued_attachments.len();
             if count == 0 {
                 app.view.status_banner = Some("No queued attachments.".to_string());
@@ -828,6 +843,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
             let text = format!("/poteto-mode {task}");
             if app.view.is_draft() {
                 let attachments = std::mem::take(&mut app.view.queued_attachments);
+                app.view.reset_composer_attachments();
                 return crate::reduce::action::submit_draft_prompt(
                     app,
                     text,
@@ -841,6 +857,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
                 return Vec::new();
             };
             let attachments = std::mem::take(&mut app.view.queued_attachments);
+            app.view.reset_composer_attachments();
             let client_msg_id = app.next_client_msg_id(now_ms);
             vec![HubCommand::SendPrompt {
                 session_id: sid,
@@ -860,6 +877,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
                     return Vec::new();
                 }
                 let attachments = std::mem::take(&mut app.view.queued_attachments);
+                app.view.reset_composer_attachments();
                 let mut cmds = set_active_poteto_mode(app, true, now_ms);
                 cmds.extend(crate::reduce::action::submit_draft_prompt(
                     app,
@@ -876,6 +894,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
             };
             let mut cmds = set_active_poteto_mode(app, true, now_ms);
             let attachments = std::mem::take(&mut app.view.queued_attachments);
+            app.view.reset_composer_attachments();
             let client_msg_id = app.next_client_msg_id(now_ms);
             cmds.push(HubCommand::SendPrompt {
                 session_id: sid,

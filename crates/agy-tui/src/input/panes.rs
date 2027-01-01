@@ -7,7 +7,10 @@ use agy_protocol::wire::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, HubCommand};
-use crate::commands::{autocomplete_composer_slash_commands, parse_slash_command};
+use crate::commands::{
+    AttachCmd, SlashCommand, autocomplete_composer_slash_commands, command_drains_attachments,
+    parse_slash_command,
+};
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{FocusPane, RightDockMode};
 use crate::widgets::word_edit::VimMode;
@@ -861,13 +864,61 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
 }
 
 pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u64) -> Vec<HubCommand> {
-    let text = app.view.composer_editor.text.trim().to_string();
-    if text.is_empty() && app.view.queued_attachments.is_empty() {
+    app.view.sync_attachments_from_composer();
+    let leading_slash = app.view.split_leading_tokens_for_slash();
+    let raw_trimmed = app.view.composer_editor.text.trim().to_string();
+    let (slash_prefix, slash_candidate) = match leading_slash {
+        Some((prefix, slash)) => (Some(prefix), slash),
+        None => (None, raw_trimmed.clone()),
+    };
+    if raw_trimmed.is_empty() && app.view.queued_attachments.is_empty() {
         return Vec::new();
     }
-    if !text.is_empty()
-        && let Some(parsed) = parse_slash_command(&text, &app.replica.available_commands)
+    if !slash_candidate.is_empty()
+        && let Some(parsed) = parse_slash_command(&slash_candidate, &app.replica.available_commands)
     {
+        let apply_post_slash = |app: &mut App, cmd: &SlashCommand, prefix: &Option<String>| {
+            if let Some(pref) = prefix {
+                if command_drains_attachments(cmd)
+                    || matches!(
+                        cmd,
+                        SlashCommand::Attach(AttachCmd::Clear)
+                            | SlashCommand::PotetoMode(
+                                crate::commands::PotetoModeCmdAction::RunTask { .. }
+                            )
+                    )
+                {
+                    if matches!(cmd, SlashCommand::Attach(AttachCmd::Clear)) {
+                        app.view.composer_editor.push_undo();
+                    }
+                    let _ = app.view.composer_editor.take_submitted();
+                    app.view.composer_editor.enter_insert_mode();
+                } else {
+                    app.view.composer_editor.set_text(pref.clone());
+                    app.view.composer_editor.cursor = app.view.composer_editor.text.len();
+                    app.view.composer_editor.enter_insert_mode();
+                    app.view.sync_attachments_from_composer();
+                }
+            } else {
+                let _ = app.view.composer_editor.take_submitted();
+                app.view.composer_editor.enter_insert_mode();
+                if let Some(sid) = app.view.viewed_session_id().cloned() {
+                    app.view.session_drafts.remove(&sid);
+                }
+            }
+            app.view.scroll_offset_from_bottom = 0;
+            app.view.history_pinned_msg_id = None;
+        };
+        let is_draft_send_cmd = |cmd: &SlashCommand| {
+            matches!(
+                cmd,
+                SlashCommand::Attach(AttachCmd::Send { .. })
+                    | SlashCommand::PotetoMode(
+                        crate::commands::PotetoModeCmdAction::RunTask { .. }
+                            | crate::commands::PotetoModeCmdAction::LockAndRunTask { .. }
+                    )
+            )
+        };
         match parsed {
             Ok(cmd) => {
                 let cmd = if delivery == PromptDelivery::SteerInterrupt {
@@ -882,19 +933,19 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
                 } else {
                     cmd
                 };
-                let _ = app.view.composer_editor.take_submitted();
-                app.view.composer_editor.enter_insert_mode();
-                if let Some(sid) = app.view.viewed_session_id().cloned() {
-                    app.view.session_drafts.remove(&sid);
+                if app.view.draft().is_some_and(|d| d.is_submitting()) && is_draft_send_cmd(&cmd) {
+                    app.view.set_status_banner("Starting chat...", now_ms);
+                    return Vec::new();
                 }
-                app.view.scroll_offset_from_bottom = 0;
-                app.view.history_pinned_msg_id = None;
+                apply_post_slash(app, &cmd, &slash_prefix);
                 return crate::input::slash::dispatch_slash_command(app, cmd, now_ms);
             }
             Err(err) => {
-                if !text.contains(char::is_whitespace) && !text[1..].contains('/') {
+                if !slash_candidate.contains(char::is_whitespace)
+                    && !slash_candidate[1..].contains('/')
+                {
                     let matches = autocomplete_composer_slash_commands(
-                        &text,
+                        &slash_candidate,
                         &app.replica.available_commands,
                     );
                     if matches.len() == 1 {
@@ -909,31 +960,41 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
                         {
                             return match resolved {
                                 Ok(cmd) => {
-                                    let _ = app.view.composer_editor.take_submitted();
-                                    app.view.composer_editor.enter_insert_mode();
-                                    if let Some(sid) = app.view.viewed_session_id().cloned() {
-                                        app.view.session_drafts.remove(&sid);
+                                    if app.view.draft().is_some_and(|d| d.is_submitting())
+                                        && is_draft_send_cmd(&cmd)
+                                    {
+                                        app.view.set_status_banner("Starting chat...", now_ms);
+                                        return Vec::new();
                                     }
-                                    app.view.scroll_offset_from_bottom = 0;
-                                    app.view.history_pinned_msg_id = None;
+                                    apply_post_slash(app, &cmd, &slash_prefix);
                                     crate::input::slash::dispatch_slash_command(app, cmd, now_ms)
                                 }
                                 Err(_) => {
                                     app.view.composer_editor.push_undo();
-                                    app.view
-                                        .composer_editor
-                                        .set_text(format!("{cmd_token} "));
+                                    let next = match &slash_prefix {
+                                        Some(pref) => format!("{pref}{cmd_token} "),
+                                        None => format!("{cmd_token} "),
+                                    };
+                                    app.view.composer_editor.set_text(next);
                                     app.view.composer_editor.enter_insert_mode();
+                                    app.view.sync_attachments_from_composer();
                                     Vec::new()
                                 }
                             };
                         }
                     }
                 }
-                let _ = app.view.composer_editor.take_submitted();
-                app.view.composer_editor.enter_insert_mode();
-                if let Some(sid) = app.view.viewed_session_id().cloned() {
-                    app.view.session_drafts.remove(&sid);
+                if let Some(pref) = slash_prefix {
+                    app.view.composer_editor.set_text(pref);
+                    app.view.composer_editor.cursor = app.view.composer_editor.text.len();
+                    app.view.composer_editor.enter_insert_mode();
+                    app.view.sync_attachments_from_composer();
+                } else {
+                    let _ = app.view.composer_editor.take_submitted();
+                    app.view.composer_editor.enter_insert_mode();
+                    if let Some(sid) = app.view.viewed_session_id().cloned() {
+                        app.view.session_drafts.remove(&sid);
+                    }
                 }
                 app.view.scroll_offset_from_bottom = 0;
                 app.view.history_pinned_msg_id = None;
@@ -947,12 +1008,13 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
             }
         }
     }
+    let (text, attachments) = app.view.preview_prompt_submission();
     if app.view.is_draft() {
         return crate::reduce::action::submit_draft_prompt(
             app,
             text,
             delivery,
-            Vec::new(),
+            attachments,
             true,
             now_ms,
         );
@@ -973,14 +1035,14 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
         app.modal = AppModal::HomeDirGuard { selected_idx: 0 };
         return Vec::new();
     }
-    let _ = app.view.composer_editor.take_submitted();
-    app.view.composer_editor.enter_insert_mode();
+    app.view.finish_prompt_submission();
     app.view.session_drafts.remove(&sid);
+    app.view.attachment_drafts.remove(&sid);
+    app.view.attachment_pool_drafts.remove(&sid);
     app.view.scroll_offset_from_bottom = 0;
     app.view.history_scroll = 0;
     app.view.history_cursor_idx = 0;
     app.view.history_pinned_msg_id = None;
-    let attachments = std::mem::take(&mut app.view.queued_attachments);
     let client_msg_id = app.next_client_msg_id(now_ms);
     vec![HubCommand::SendPrompt {
         session_id: sid,
@@ -1067,22 +1129,31 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 Vec::new()
             }
             KeyCode::Tab => {
-                let trimmed = app.view.composer_editor.text.trim_start();
-                if trimmed.starts_with('/')
-                    && !trimmed.contains(char::is_whitespace)
-                    && !trimmed[1..].contains('/')
+                let (prefix, slash_candidate) = match app.view.split_leading_tokens_for_slash() {
+                    Some((pref, slash)) => (Some(pref), slash),
+                    None => (
+                        None,
+                        app.view.composer_editor.text.trim_start().to_string(),
+                    ),
+                };
+                if slash_candidate.starts_with('/')
+                    && !slash_candidate.contains(char::is_whitespace)
+                    && !slash_candidate[1..].contains('/')
                 {
                     let matches = autocomplete_composer_slash_commands(
-                        trimmed,
+                        &slash_candidate,
                         &app.replica.available_commands,
                     );
                     if let Some((usage, _)) = matches.first() {
                         let cmd_name =
                             usage.split_whitespace().next().unwrap_or(usage.as_str());
-                        app.view
-                            .composer_editor
-                            .set_text(format!("{cmd_name} "));
+                        let next = match prefix {
+                            Some(pref) => format!("{pref}{cmd_name} "),
+                            None => format!("{cmd_name} "),
+                        };
+                        app.view.composer_editor.set_text(next);
                         app.view.composer_editor.enter_insert_mode();
+                        app.view.sync_attachments_from_composer();
                     }
                 }
                 Vec::new()
@@ -1112,6 +1183,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 {
                     app.view.composer_editor.insert_char(ch);
                 }
+                app.view.sync_attachments_from_composer();
                 Vec::new()
             }
         },
@@ -1120,6 +1192,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 return match key.code {
                     KeyCode::Char('r') | KeyCode::Char('R') => {
                         app.view.composer_editor.redo();
+                        app.view.sync_attachments_from_composer();
                         Vec::new()
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') => {
@@ -1186,6 +1259,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 }
                 KeyCode::Char(ch) => {
                     let out = app.view.composer_editor.handle_vim_key(ch);
+                    app.view.sync_attachments_from_composer();
                     if out.center_transcript_bottom {
                         app.view.copy_tooltip = None;
                         app.view.scroll_offset_from_bottom = 0;

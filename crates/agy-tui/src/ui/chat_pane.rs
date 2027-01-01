@@ -1421,12 +1421,15 @@ pub fn render_center_chat(
     let slash_hints = if view.focus == FocusPane::CenterComposer
         && view.composer_editor.vim_mode() == VimMode::Insert
     {
-        let trimmed = view.composer_editor.text.trim_start();
-        if trimmed.starts_with('/')
-            && !trimmed.contains(char::is_whitespace)
-            && !trimmed[1..].contains('/')
+        let slash_candidate = match view.split_leading_tokens_for_slash() {
+            Some((_, slash)) => slash,
+            None => view.composer_editor.text.trim_start().to_string(),
+        };
+        if slash_candidate.starts_with('/')
+            && !slash_candidate.contains(char::is_whitespace)
+            && !slash_candidate[1..].contains('/')
         {
-            autocomplete_composer_slash_commands(trimmed, &replica.available_commands)
+            autocomplete_composer_slash_commands(&slash_candidate, &replica.available_commands)
         } else {
             Vec::new()
         }
@@ -1442,7 +1445,7 @@ pub fn render_center_chat(
     let is_draft_submitting = view.draft().is_some_and(|d| d.is_submitting());
     let status_chips_h = u16::from(
         visible_banner.is_some()
-            || !view.queued_attachments.is_empty()
+            || !view.active_token_attachments().is_empty()
             || !slash_hints.is_empty()
             || is_draft_submitting
             || summary.is_some_and(|s| {
@@ -2349,9 +2352,29 @@ pub fn render_center_chat(
                 Style::default().fg(to_ratatui_color(p.accent_primary)),
             ));
         }
-        if !view.queued_attachments.is_empty() {
+        let active_atts = view.active_token_attachments();
+        if !active_atts.is_empty() {
+            let count = active_atts.len();
+            let prefix = format!("[{count} attached");
+            let max_chip_w = (chips_inner.width as usize).saturating_sub(2);
+            let chip_label = if max_chip_w < 22 {
+                format!("{prefix}] ")
+            } else {
+                let raw_list = active_atts
+                    .iter()
+                    .map(|(id, att)| format!("{id}: {}", strip_ansi_and_controls(&att.filename)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let list_budget = max_chip_w.saturating_sub(prefix.len() + 5);
+                if list_budget == 0 {
+                    format!("{prefix}] ")
+                } else {
+                    let fitted = trunc_to_width(&raw_list, list_budget);
+                    format!("{prefix} · {fitted}] ")
+                }
+            };
             chip_spans.push(Span::styled(
-                format!("[{} attached] ", view.queued_attachments.len()),
+                chip_label,
                 Style::default().fg(to_ratatui_color(p.accent_secondary)),
             ));
         }

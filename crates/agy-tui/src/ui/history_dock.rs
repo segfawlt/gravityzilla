@@ -723,6 +723,7 @@ pub fn history_reuse_prompt(app: &mut App, prompt_idx: usize) {
     };
     let text = prompt.reuse_text.trim().to_string();
     app.view.composer_editor.push_undo();
+    app.view.reset_composer_attachments();
     app.view.composer_editor.set_text(text);
     app.view.composer_editor.cursor = app.view.composer_editor.text.len();
     app.view.composer_editor.history_idx = None;

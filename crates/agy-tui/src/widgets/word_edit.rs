@@ -3,6 +3,276 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const MAX_UNDO_STACK: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicTokenSpan {
+    pub start: usize,
+    pub end: usize,
+    pub id: u32,
+    pub kind: &'static str,
+}
+
+pub fn format_attachment_token(mime_type: &str, id: u32) -> String {
+    let kind = if mime_type.starts_with("image/") {
+        "Image"
+    } else if mime_type.eq_ignore_ascii_case("application/pdf") {
+        "PDF"
+    } else {
+        "File"
+    };
+    format!("[{kind} {id}]")
+}
+
+pub fn parse_atomic_tokens(text: &str) -> Vec<AtomicTokenSpan> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let rest = &bytes[i + 1..];
+            let matched = if let Some(r) = rest.strip_prefix(b"Image ") {
+                Some(("Image", 6usize, r))
+            } else if let Some(r) = rest.strip_prefix(b"PDF ") {
+                Some(("PDF", 4usize, r))
+            } else {
+                rest.strip_prefix(b"File ").map(|r| ("File", 5usize, r))
+            };
+            if let Some((kind, prefix_len, digits_rest)) = matched {
+                let mut d_len = 0usize;
+                while d_len < digits_rest.len() && d_len < 4 && digits_rest[d_len].is_ascii_digit()
+                {
+                    d_len += 1;
+                }
+                if d_len >= 1
+                    && digits_rest[0] != b'0'
+                    && d_len < digits_rest.len()
+                    && digits_rest[d_len] == b']'
+                    && let Ok(id_str) = std::str::from_utf8(&digits_rest[..d_len])
+                    && let Ok(id) = id_str.parse::<u32>()
+                {
+                    let end = i + 1 + prefix_len + d_len + 1;
+                    out.push(AtomicTokenSpan {
+                        start: i,
+                        end,
+                        id,
+                        kind,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_word_boundary_left_atomic(s: &str, cursor: usize, tokens: &[AtomicTokenSpan]) -> usize {
+    let end = clamp_char_boundary(s, cursor);
+    let mut pos = end;
+    while pos > 0 {
+        if let Some(tok) = tokens.iter().find(|t| t.start < pos && pos <= t.end) {
+            return tok.start;
+        }
+        let Some((prev, ch)) = s[..pos].char_indices().next_back() else {
+            return 0;
+        };
+        if ch.is_whitespace() {
+            pos = prev;
+        } else {
+            break;
+        }
+    }
+    if pos == 0 {
+        return 0;
+    }
+    if let Some(tok) = tokens.iter().find(|t| t.start < pos && pos <= t.end) {
+        return tok.start;
+    }
+    let Some((first_idx, first_ch)) = s[..pos].char_indices().next_back() else {
+        return 0;
+    };
+    let target = CharClass::of(first_ch);
+    let mut boundary = first_idx;
+    while boundary > 0 {
+        if tokens.iter().any(|t| t.end == boundary) {
+            break;
+        }
+        let Some((idx, ch)) = s[..boundary].char_indices().next_back() else {
+            break;
+        };
+        if CharClass::of(ch) == target {
+            boundary = idx;
+        } else {
+            break;
+        }
+    }
+    boundary
+}
+
+fn find_word_boundary_right_atomic(s: &str, cursor: usize, tokens: &[AtomicTokenSpan]) -> usize {
+    let start = clamp_char_boundary(s, cursor);
+    let mut pos = start;
+    while pos < s.len() {
+        if let Some(tok) = tokens.iter().find(|t| t.start <= pos && pos < t.end) {
+            return tok.end;
+        }
+        let Some(ch) = s[pos..].chars().next() else {
+            return s.len();
+        };
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if pos >= s.len() {
+        return s.len();
+    }
+    if let Some(tok) = tokens.iter().find(|t| t.start <= pos && pos < t.end) {
+        return tok.end;
+    }
+    let Some(first_ch) = s[pos..].chars().next() else {
+        return s.len();
+    };
+    let target = CharClass::of(first_ch);
+    let mut boundary = pos + first_ch.len_utf8();
+    while boundary < s.len() {
+        if tokens.iter().any(|t| t.start == boundary) {
+            break;
+        }
+        let Some(ch) = s[boundary..].chars().next() else {
+            break;
+        };
+        if CharClass::of(ch) == target {
+            boundary += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    boundary
+}
+
+fn find_next_word_start_atomic(text: &str, cursor: usize, tokens: &[AtomicTokenSpan]) -> usize {
+    let cur = clamp_char_boundary(text, cursor);
+    if cur >= text.len() {
+        return cur;
+    }
+    let mut pos = cur;
+    if let Some(tok) = tokens.iter().find(|t| t.start <= pos && pos < t.end) {
+        pos = tok.end;
+        while pos < text.len() {
+            let Some(ch) = text[pos..].chars().next() else {
+                return text.len();
+            };
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                return pos;
+            }
+        }
+        return text.len();
+    }
+    let Some(first) = text[pos..].chars().next() else {
+        return cur;
+    };
+    let first_class = CharClass::of(first);
+    if first_class != CharClass::Space {
+        pos += first.len_utf8();
+        while pos < text.len() {
+            if tokens.iter().any(|t| t.start == pos) {
+                return pos;
+            }
+            let Some(ch) = text[pos..].chars().next() else {
+                return text.len();
+            };
+            let c = CharClass::of(ch);
+            if c == CharClass::Space {
+                while pos < text.len() {
+                    let Some(ws_ch) = text[pos..].chars().next() else {
+                        return text.len();
+                    };
+                    if ws_ch.is_whitespace() {
+                        pos += ws_ch.len_utf8();
+                    } else {
+                        return pos;
+                    }
+                }
+                return text.len();
+            } else if c != first_class {
+                return pos;
+            }
+            pos += ch.len_utf8();
+        }
+        return text.len();
+    }
+    pos += first.len_utf8();
+    while pos < text.len() {
+        let Some(ch) = text[pos..].chars().next() else {
+            return text.len();
+        };
+        if !ch.is_whitespace() {
+            return pos;
+        }
+        pos += ch.len_utf8();
+    }
+    text.len()
+}
+
+fn inner_word_range_atomic(
+    text: &str,
+    cursor: usize,
+    tokens: &[AtomicTokenSpan],
+) -> Option<(usize, usize)> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut cur = clamp_char_boundary(text, cursor);
+    let (line_start, line_end) = line_bounds_at(text, cur);
+    if line_start == line_end {
+        return None;
+    }
+    if cur >= line_end {
+        if let Some(tok) = tokens.iter().find(|t| t.end == line_end && t.start >= line_start) {
+            return Some((tok.start, tok.end));
+        }
+        cur = line_start + text[line_start..line_end].char_indices().next_back()?.0;
+    }
+    if let Some(tok) = tokens.iter().find(|t| t.start <= cur && cur < t.end) {
+        return Some((tok.start, tok.end));
+    }
+    let ch = text[cur..line_end].chars().next()?;
+    let target = CharClass::of(ch);
+    let mut start = cur;
+    while start > line_start {
+        if tokens.iter().any(|t| t.end == start) {
+            break;
+        }
+        let Some((off, prev)) = text[line_start..start].char_indices().next_back() else {
+            break;
+        };
+        if CharClass::of(prev) == target {
+            start = line_start + off;
+        } else {
+            break;
+        }
+    }
+    let mut end = cur + ch.len_utf8();
+    while end < line_end {
+        if tokens.iter().any(|t| t.start == end) {
+            break;
+        }
+        let Some(next) = text[end..line_end].chars().next() else {
+            break;
+        };
+        if CharClass::of(next) == target {
+            end += next.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharClass {
     Space,
     Word,
@@ -257,6 +527,7 @@ pub struct TextEditor {
     pub pending_op: Option<PendingOp>,
     pub visual_anchor: Option<usize>,
     pub yank_register: String,
+    pub atomic_tokens_enabled: bool,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 }
@@ -280,9 +551,68 @@ impl TextEditor {
             pending_op: None,
             visual_anchor: None,
             yank_register: String::new(),
+            atomic_tokens_enabled: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    pub fn set_atomic_tokens_enabled(&mut self, enabled: bool) {
+        self.atomic_tokens_enabled = enabled;
+        if enabled {
+            self.cursor = self.snap_cursor_out_of_token(self.cursor, self.vim_mode == VimMode::Normal);
+        }
+    }
+
+    pub fn atomic_tokens(&self) -> Vec<AtomicTokenSpan> {
+        if self.atomic_tokens_enabled {
+            parse_atomic_tokens(&self.text)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn snap_cursor_out_of_token(&self, idx: usize, prefer_start: bool) -> usize {
+        let cur = clamp_char_boundary(&self.text, idx);
+        if !self.atomic_tokens_enabled {
+            return cur;
+        }
+        for tok in parse_atomic_tokens(&self.text) {
+            if tok.start < cur && cur < tok.end {
+                return if prefer_start || cur - tok.start <= tok.end - cur {
+                    tok.start
+                } else {
+                    tok.end
+                };
+            }
+        }
+        cur
+    }
+
+    pub fn expand_atomic_range(&self, mut lo: usize, mut hi: usize) -> (usize, usize) {
+        if !self.atomic_tokens_enabled || lo >= hi {
+            return (lo, hi);
+        }
+        let tokens = parse_atomic_tokens(&self.text);
+        loop {
+            let mut changed = false;
+            for tok in &tokens {
+                if tok.start < hi && tok.end > lo {
+                    if tok.start < lo {
+                        lo = tok.start;
+                        changed = true;
+                    }
+                    if tok.end > hi {
+                        hi = tok.end;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (lo, hi)
     }
 
     pub fn with_text(s: impl Into<String>) -> Self {
@@ -329,7 +659,7 @@ impl TextEditor {
         self.vim_mode = VimMode::Insert;
         self.pending_op = None;
         self.visual_anchor = None;
-        self.cursor = clamp_char_boundary(&self.text, self.cursor);
+        self.cursor = self.snap_cursor_out_of_token(self.cursor, false);
     }
 
     pub fn enter_normal_mode(&mut self) {
@@ -345,6 +675,21 @@ impl TextEditor {
         if line_start == line_end {
             self.cursor = line_start;
             return;
+        }
+        if self.atomic_tokens_enabled {
+            let tokens = parse_atomic_tokens(&self.text);
+            if let Some(tok) = tokens
+                .iter()
+                .find(|t| t.start >= line_start && t.end == line_end)
+                && cur >= tok.start
+            {
+                self.cursor = tok.start;
+                return;
+            }
+            if let Some(tok) = tokens.iter().find(|t| t.start < cur && cur < t.end) {
+                self.cursor = tok.start;
+                return;
+            }
         }
         if cur >= line_end {
             if let Some((last_off, _)) = self.text[line_start..line_end].char_indices().next_back() {
@@ -381,7 +726,7 @@ impl TextEditor {
         self.redo_stack
             .push((self.text.clone(), clamp_char_boundary(&self.text, self.cursor)));
         self.text = prev_text;
-        self.cursor = clamp_char_boundary(&self.text, prev_cursor);
+        self.cursor = self.snap_cursor_out_of_token(prev_cursor, self.vim_mode == VimMode::Normal);
         self.reset_transient_vim_state();
         if self.vim_mode == VimMode::Normal {
             self.clamp_normal_cursor_eol();
@@ -400,7 +745,7 @@ impl TextEditor {
         self.undo_stack
             .push((self.text.clone(), clamp_char_boundary(&self.text, self.cursor)));
         self.text = next_text;
-        self.cursor = clamp_char_boundary(&self.text, next_cursor);
+        self.cursor = self.snap_cursor_out_of_token(next_cursor, self.vim_mode == VimMode::Normal);
         self.reset_transient_vim_state();
         if self.vim_mode == VimMode::Normal {
             self.clamp_normal_cursor_eol();
@@ -434,7 +779,7 @@ impl TextEditor {
                 } else {
                     hi
                 };
-                Some((lo, hi_end))
+                Some(self.expand_atomic_range(lo, hi_end))
             }
             VimMode::VisualLine => {
                 let (lo_start, _) = line_bounds_at(&self.text, lo);
@@ -465,14 +810,14 @@ impl TextEditor {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         let mapped = if ch == '\r' { '\n' } else { ch };
         self.text.insert(cur, mapped);
         self.cursor = cur + mapped.len_utf8();
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         let normalized = normalize_newlines(s);
         self.text.insert_str(cur, &normalized);
         self.cursor = cur + normalized.len();
@@ -482,8 +827,18 @@ impl TextEditor {
         self.insert_char('\n');
     }
 
+    fn expand_atomic_range_checked(&self, lo: usize, hi: usize) -> (usize, usize, bool) {
+        if !self.atomic_tokens_enabled || lo >= hi {
+            return (lo, hi, false);
+        }
+        let tokens = parse_atomic_tokens(&self.text);
+        let hit_token = tokens.iter().any(|tok| tok.start < hi && tok.end > lo);
+        let (exp_lo, exp_hi) = self.expand_atomic_range(lo, hi);
+        (exp_lo, exp_hi, hit_token)
+    }
+
     pub fn backspace(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         if cur == 0 {
             self.cursor = 0;
             return;
@@ -492,12 +847,16 @@ impl TextEditor {
             self.cursor = 0;
             return;
         };
-        self.text.drain(prev..cur);
-        self.cursor = prev;
+        let (lo, hi, hit_token) = self.expand_atomic_range_checked(prev, cur);
+        if hit_token {
+            self.push_undo();
+        }
+        self.text.drain(lo..hi);
+        self.cursor = lo;
     }
 
     pub fn delete_forward(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         if cur >= self.text.len() {
             self.cursor = self.text.len();
             return;
@@ -505,49 +864,103 @@ impl TextEditor {
         let Some(ch) = self.text[cur..].chars().next() else {
             return;
         };
-        self.text.drain(cur..cur + ch.len_utf8());
-        self.cursor = cur;
+        let (lo, hi, hit_token) = self.expand_atomic_range_checked(cur, cur + ch.len_utf8());
+        if hit_token {
+            self.push_undo();
+        }
+        self.text.drain(lo..hi);
+        self.cursor = lo;
     }
 
     pub fn delete_word_back(&mut self) {
+        if self.atomic_tokens_enabled {
+            let cur = self.snap_cursor_out_of_token(self.cursor, false);
+            let tokens = parse_atomic_tokens(&self.text);
+            let left = find_word_boundary_left_atomic(&self.text, cur, &tokens);
+            let (lo, hi, hit_token) = self.expand_atomic_range_checked(left, cur);
+            if hit_token {
+                self.push_undo();
+            }
+            self.text.drain(lo..hi);
+            self.cursor = lo;
+            return;
+        }
         let (next_text, next_cursor) = delete_word_backward(&self.text, self.cursor);
         self.text = next_text;
         self.cursor = next_cursor;
     }
 
     pub fn delete_word_fwd(&mut self) {
+        if self.atomic_tokens_enabled {
+            let cur = self.snap_cursor_out_of_token(self.cursor, false);
+            let tokens = parse_atomic_tokens(&self.text);
+            let right = find_word_boundary_right_atomic(&self.text, cur, &tokens);
+            let (lo, hi, hit_token) = self.expand_atomic_range_checked(cur, right);
+            if hit_token {
+                self.push_undo();
+            }
+            self.text.drain(lo..hi);
+            self.cursor = lo;
+            return;
+        }
         let (next_text, next_cursor) = delete_word_forward(&self.text, self.cursor);
         self.text = next_text;
         self.cursor = next_cursor;
     }
 
     pub fn move_left(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, true);
         if cur == 0 {
             self.cursor = 0;
             return;
         }
+        if self.atomic_tokens_enabled
+            && let Some(tok) = parse_atomic_tokens(&self.text)
+                .into_iter()
+                .find(|t| t.end == cur)
+        {
+            self.cursor = tok.start;
+            return;
+        }
         if let Some((prev, _)) = self.text[..cur].char_indices().next_back() {
-            self.cursor = prev;
+            self.cursor = self.snap_cursor_out_of_token(prev, true);
         }
     }
 
     pub fn move_right(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         if cur >= self.text.len() {
             self.cursor = self.text.len();
             return;
         }
+        if self.atomic_tokens_enabled
+            && let Some(tok) = parse_atomic_tokens(&self.text)
+                .into_iter()
+                .find(|t| t.start == cur)
+        {
+            self.cursor = tok.end;
+            return;
+        }
         if let Some(ch) = self.text[cur..].chars().next() {
-            self.cursor = cur + ch.len_utf8();
+            self.cursor = self.snap_cursor_out_of_token(cur + ch.len_utf8(), false);
         }
     }
 
     pub fn move_word_left(&mut self) {
+        if self.atomic_tokens_enabled {
+            let tokens = parse_atomic_tokens(&self.text);
+            self.cursor = find_word_boundary_left_atomic(&self.text, self.cursor, &tokens);
+            return;
+        }
         self.cursor = find_word_boundary_left(&self.text, self.cursor);
     }
 
     pub fn move_word_right(&mut self) {
+        if self.atomic_tokens_enabled {
+            let tokens = parse_atomic_tokens(&self.text);
+            self.cursor = find_word_boundary_right_atomic(&self.text, self.cursor, &tokens);
+            return;
+        }
         self.cursor = find_word_boundary_right(&self.text, self.cursor);
     }
 
@@ -579,6 +992,62 @@ impl TextEditor {
         let cur = clamp_char_boundary(&self.text, self.cursor);
         if cur >= self.text.len() {
             self.clamp_normal_cursor_eol();
+            return;
+        }
+        if self.atomic_tokens_enabled {
+            let tokens = parse_atomic_tokens(&self.text);
+            let mut pos = if let Some(tok) = tokens.iter().find(|t| t.start <= cur && cur < t.end) {
+                tok.end
+            } else {
+                let Some(cur_ch) = self.text[cur..].chars().next() else {
+                    return;
+                };
+                cur + cur_ch.len_utf8()
+            };
+            if pos >= self.text.len() {
+                self.clamp_normal_cursor_eol();
+                return;
+            }
+            while pos < self.text.len() {
+                let Some(ch) = self.text[pos..].chars().next() else {
+                    break;
+                };
+                if ch.is_whitespace() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if pos >= self.text.len() {
+                self.cursor = self.snap_cursor_out_of_token(self.text.len().saturating_sub(1), true);
+                self.clamp_normal_cursor_eol();
+                return;
+            }
+            if let Some(tok) = tokens.iter().find(|t| t.start == pos) {
+                self.cursor = tok.start;
+                return;
+            }
+            let Some(first_ch) = self.text[pos..].chars().next() else {
+                return;
+            };
+            let target = CharClass::of(first_ch);
+            let mut last_idx = pos;
+            pos += first_ch.len_utf8();
+            while pos < self.text.len() {
+                if tokens.iter().any(|t| t.start == pos) {
+                    break;
+                }
+                let Some(ch) = self.text[pos..].chars().next() else {
+                    break;
+                };
+                if CharClass::of(ch) == target {
+                    last_idx = pos;
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            self.cursor = last_idx;
             return;
         }
         let mut iter = self.text[cur..].char_indices().peekable();
@@ -643,7 +1112,7 @@ impl TextEditor {
         let prev_end = line_start - 1;
         let prev_start = self.text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let off = byte_index_for_char_col(&self.text[prev_start..prev_end], col);
-        self.cursor = prev_start + off;
+        self.cursor = self.snap_cursor_out_of_token(prev_start + off, self.vim_mode == VimMode::Normal);
         if self.vim_mode == VimMode::Normal {
             self.clamp_normal_cursor_eol();
         }
@@ -662,26 +1131,36 @@ impl TextEditor {
             .map(|off| next_start + off)
             .unwrap_or(self.text.len());
         let off = byte_index_for_char_col(&self.text[next_start..next_end], col);
-        self.cursor = next_start + off;
+        self.cursor = self.snap_cursor_out_of_token(next_start + off, self.vim_mode == VimMode::Normal);
         if self.vim_mode == VimMode::Normal {
             self.clamp_normal_cursor_eol();
         }
     }
 
     pub fn delete_to_line_start(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         let (line_start, _) = self.current_line_bounds();
         if line_start < cur {
-            self.text.drain(line_start..cur);
-            self.cursor = line_start;
+            let (lo, hi, hit_token) = self.expand_atomic_range_checked(line_start, cur);
+            if hit_token {
+                self.push_undo();
+            }
+            self.text.drain(lo..hi);
+            self.cursor = lo;
         }
     }
 
     pub fn delete_to_line_end(&mut self) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, false);
         let (_, line_end) = self.current_line_bounds();
         if cur < line_end {
-            self.text.drain(cur..line_end);
+            let (lo, hi, hit_token) = self.expand_atomic_range_checked(cur, line_end);
+            if hit_token {
+                self.push_undo();
+            }
+            self.text.drain(lo..hi);
+            self.cursor = lo;
+            return;
         }
         self.cursor = cur;
     }
@@ -694,7 +1173,7 @@ impl TextEditor {
             let prev_end = line_start - 1;
             let prev_start = self.text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
             let off = byte_index_for_char_col(&self.text[prev_start..prev_end], col);
-            self.cursor = prev_start + off;
+            self.cursor = self.snap_cursor_out_of_token(prev_start + off, self.vim_mode == VimMode::Normal);
             if self.vim_mode == VimMode::Normal {
                 self.clamp_normal_cursor_eol();
             }
@@ -732,7 +1211,7 @@ impl TextEditor {
                 .map(|off| next_start + off)
                 .unwrap_or(self.text.len());
             let off = byte_index_for_char_col(&self.text[next_start..next_end], col);
-            self.cursor = next_start + off;
+            self.cursor = self.snap_cursor_out_of_token(next_start + off, self.vim_mode == VimMode::Normal);
             if self.vim_mode == VimMode::Normal {
                 self.clamp_normal_cursor_eol();
             }
@@ -797,26 +1276,34 @@ impl TextEditor {
     }
 
     fn find_char_on_line(&mut self, target: char, till: bool) {
-        let cur = clamp_char_boundary(&self.text, self.cursor);
+        let cur = self.snap_cursor_out_of_token(self.cursor, true);
         let (_, line_end) = self.current_line_bounds();
         if cur >= line_end {
             return;
         }
-        let Some(first) = self.text[cur..].chars().next() else {
-            return;
+        let tokens = self.atomic_tokens();
+        let search_start = if let Some(tok) = tokens.iter().find(|t| t.start == cur) {
+            tok.end
+        } else {
+            let Some(first) = self.text[cur..].chars().next() else {
+                return;
+            };
+            cur + first.len_utf8()
         };
-        let search_start = cur + first.len_utf8();
         if search_start >= line_end {
             return;
         }
         if let Some((off, _)) = self.text[search_start..line_end]
             .char_indices()
-            .find(|(_, c)| *c == target)
+            .find(|(off, c)| {
+                let abs = search_start + *off;
+                *c == target && !tokens.iter().any(|t| t.start < abs && abs < t.end)
+            })
         {
             let found = search_start + off;
             if till {
                 if let Some((prev, _)) = self.text[..found].char_indices().next_back() {
-                    self.cursor = prev;
+                    self.cursor = self.snap_cursor_out_of_token(prev, true);
                 }
             } else {
                 self.cursor = found;
@@ -860,11 +1347,18 @@ impl TextEditor {
                 }
                 (PendingOp::Delete, 'w') => {
                     self.push_undo();
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
-                    let end = find_next_word_start(&self.text, cur);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
+                    let tokens = self.atomic_tokens();
+                    let end = if self.atomic_tokens_enabled {
+                        find_next_word_start_atomic(&self.text, cur, &tokens)
+                    } else {
+                        find_next_word_start(&self.text, cur)
+                    };
                     if end > cur {
-                        let y = self.text[cur..end].to_string();
-                        self.text.drain(cur..end);
+                        let (lo, hi) = self.expand_atomic_range(cur, end);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -872,12 +1366,14 @@ impl TextEditor {
                     return outcome;
                 }
                 (PendingOp::Delete, '$') => {
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
                     let (_, line_end) = self.current_line_bounds();
                     if cur < line_end {
                         self.push_undo();
-                        let y = self.text[cur..line_end].to_string();
-                        self.text.drain(cur..line_end);
+                        let (lo, hi) = self.expand_atomic_range(cur, line_end);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -885,13 +1381,14 @@ impl TextEditor {
                     return outcome;
                 }
                 (PendingOp::Delete, '0') => {
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
                     let (line_start, _) = self.current_line_bounds();
                     if line_start < cur {
                         self.push_undo();
-                        let y = self.text[line_start..cur].to_string();
-                        self.text.drain(line_start..cur);
-                        self.cursor = line_start;
+                        let (lo, hi) = self.expand_atomic_range(line_start, cur);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -903,11 +1400,18 @@ impl TextEditor {
                     return outcome;
                 }
                 (PendingOp::DeleteInner, 'w') => {
-                    if let Some((s, e)) = inner_word_range(&self.text, self.cursor) {
+                    let range = if self.atomic_tokens_enabled {
+                        let tokens = parse_atomic_tokens(&self.text);
+                        inner_word_range_atomic(&self.text, self.cursor, &tokens)
+                    } else {
+                        inner_word_range(&self.text, self.cursor)
+                    };
+                    if let Some((s, e)) = range {
                         self.push_undo();
-                        let y = self.text[s..e].to_string();
-                        self.text.drain(s..e);
-                        self.cursor = s;
+                        let (lo, hi) = self.expand_atomic_range(s, e);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -927,11 +1431,18 @@ impl TextEditor {
                 }
                 (PendingOp::Change, 'w') => {
                     self.push_undo();
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
-                    let end = find_word_boundary_right(&self.text, cur);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
+                    let end = if self.atomic_tokens_enabled {
+                        let tokens = parse_atomic_tokens(&self.text);
+                        find_word_boundary_right_atomic(&self.text, cur, &tokens)
+                    } else {
+                        find_word_boundary_right(&self.text, cur)
+                    };
                     if end > cur {
-                        let y = self.text[cur..end].to_string();
-                        self.text.drain(cur..end);
+                        let (lo, hi) = self.expand_atomic_range(cur, end);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -940,11 +1451,13 @@ impl TextEditor {
                 }
                 (PendingOp::Change, '$') => {
                     self.push_undo();
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
                     let (_, line_end) = self.current_line_bounds();
                     if cur < line_end {
-                        let y = self.text[cur..line_end].to_string();
-                        self.text.drain(cur..line_end);
+                        let (lo, hi) = self.expand_atomic_range(cur, line_end);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -956,11 +1469,18 @@ impl TextEditor {
                     return outcome;
                 }
                 (PendingOp::ChangeInner, 'w') => {
-                    if let Some((s, e)) = inner_word_range(&self.text, self.cursor) {
+                    let range = if self.atomic_tokens_enabled {
+                        let tokens = parse_atomic_tokens(&self.text);
+                        inner_word_range_atomic(&self.text, self.cursor, &tokens)
+                    } else {
+                        inner_word_range(&self.text, self.cursor)
+                    };
+                    if let Some((s, e)) = range {
                         self.push_undo();
-                        let y = self.text[s..e].to_string();
-                        self.text.drain(s..e);
-                        self.cursor = s;
+                        let (lo, hi) = self.expand_atomic_range(s, e);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = lo;
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -975,8 +1495,13 @@ impl TextEditor {
                     return outcome;
                 }
                 (PendingOp::Yank, 'w') => {
-                    let cur = clamp_char_boundary(&self.text, self.cursor);
-                    let end = find_word_boundary_right(&self.text, cur);
+                    let cur = self.snap_cursor_out_of_token(self.cursor, true);
+                    let end = if self.atomic_tokens_enabled {
+                        let tokens = parse_atomic_tokens(&self.text);
+                        find_word_boundary_right_atomic(&self.text, cur, &tokens)
+                    } else {
+                        find_word_boundary_right(&self.text, cur)
+                    };
                     let y = self.text[cur..end].to_string();
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
@@ -1000,7 +1525,12 @@ impl TextEditor {
                 'k' => self.move_up_line(),
                 'l' => self.move_right(),
                 'w' => {
-                    self.cursor = find_next_word_start(&self.text, self.cursor);
+                    if self.atomic_tokens_enabled {
+                        let tokens = parse_atomic_tokens(&self.text);
+                        self.cursor = find_next_word_start_atomic(&self.text, self.cursor, &tokens);
+                    } else {
+                        self.cursor = find_next_word_start(&self.text, self.cursor);
+                    }
                 }
                 'b' => self.move_word_left(),
                 'e' => self.move_word_end(),
@@ -1027,19 +1557,21 @@ impl TextEditor {
                 }
                 'y' => {
                     if let Some((s, e)) = self.visual_byte_range() {
-                        let y = self.text[s..e].to_string();
+                        let (lo, hi) = self.expand_atomic_range(s, e);
+                        let y = self.text[lo..hi].to_string();
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
-                        self.cursor = s;
+                        self.cursor = lo;
                     }
                     self.reset_transient_vim_state();
                 }
                 'd' | 'x' => {
                     if let Some((s, e)) = self.visual_byte_range() {
                         self.push_undo();
-                        let y = self.text[s..e].to_string();
-                        self.text.drain(s..e);
-                        self.cursor = clamp_char_boundary(&self.text, s);
+                        let (lo, hi) = self.expand_atomic_range(s, e);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = self.snap_cursor_out_of_token(lo, true);
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -1048,9 +1580,10 @@ impl TextEditor {
                 'c' | 's' => {
                     if let Some((s, e)) = self.visual_byte_range() {
                         self.push_undo();
-                        let y = self.text[s..e].to_string();
-                        self.text.drain(s..e);
-                        self.cursor = clamp_char_boundary(&self.text, s);
+                        let (lo, hi) = self.expand_atomic_range(s, e);
+                        let y = self.text[lo..hi].to_string();
+                        self.text.drain(lo..hi);
+                        self.cursor = self.snap_cursor_out_of_token(lo, false);
                         self.yank_register = y.clone();
                         outcome.yanked_osc52 = Some(y);
                     }
@@ -1082,7 +1615,12 @@ impl TextEditor {
             'j' => self.move_down_or_history(),
             'k' => self.move_up_or_history(),
             'w' => {
-                self.cursor = find_next_word_start(&self.text, self.cursor);
+                if self.atomic_tokens_enabled {
+                    let tokens = parse_atomic_tokens(&self.text);
+                    self.cursor = find_next_word_start_atomic(&self.text, self.cursor, &tokens);
+                } else {
+                    self.cursor = find_next_word_start(&self.text, self.cursor);
+                }
                 self.clamp_normal_cursor_eol();
             }
             'b' => {
@@ -1107,7 +1645,7 @@ impl TextEditor {
             'i' => self.enter_insert_mode(),
             'a' => {
                 let (_, line_end) = self.current_line_bounds();
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 if cur < line_end {
                     self.move_right();
                 }
@@ -1136,13 +1674,15 @@ impl TextEditor {
             }
             's' => {
                 self.push_undo();
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 let (_, line_end) = self.current_line_bounds();
                 if cur < line_end
                     && let Some(c) = self.text[cur..].chars().next()
                 {
-                    let y = c.to_string();
-                    self.text.drain(cur..cur + c.len_utf8());
+                    let (lo, hi) = self.expand_atomic_range(cur, cur + c.len_utf8());
+                    let y = self.text[lo..hi].to_string();
+                    self.text.drain(lo..hi);
+                    self.cursor = lo;
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
                 }
@@ -1160,53 +1700,60 @@ impl TextEditor {
             }
             'C' => {
                 self.push_undo();
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 let (_, line_end) = self.current_line_bounds();
                 if cur < line_end {
-                    let y = self.text[cur..line_end].to_string();
-                    self.text.drain(cur..line_end);
+                    let (lo, hi) = self.expand_atomic_range(cur, line_end);
+                    let y = self.text[lo..hi].to_string();
+                    self.text.drain(lo..hi);
+                    self.cursor = lo;
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
                 }
                 self.enter_insert_mode();
             }
             'D' => {
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 let (_, line_end) = self.current_line_bounds();
                 if cur < line_end {
                     self.push_undo();
-                    let y = self.text[cur..line_end].to_string();
-                    self.text.drain(cur..line_end);
+                    let (lo, hi) = self.expand_atomic_range(cur, line_end);
+                    let y = self.text[lo..hi].to_string();
+                    self.text.drain(lo..hi);
+                    self.cursor = lo;
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
                 }
                 self.clamp_normal_cursor_eol();
             }
             'x' => {
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 let (_, line_end) = self.current_line_bounds();
                 if cur < line_end
                     && let Some(c) = self.text[cur..].chars().next()
                 {
                     self.push_undo();
-                    let y = c.to_string();
-                    self.text.drain(cur..cur + c.len_utf8());
+                    let (lo, hi) = self.expand_atomic_range(cur, cur + c.len_utf8());
+                    let y = self.text[lo..hi].to_string();
+                    self.text.drain(lo..hi);
+                    self.cursor = lo;
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
                     self.clamp_normal_cursor_eol();
                 }
             }
             'X' => {
-                let cur = clamp_char_boundary(&self.text, self.cursor);
+                let cur = self.snap_cursor_out_of_token(self.cursor, true);
                 let (line_start, _) = self.current_line_bounds();
                 if cur > line_start
-                    && let Some((prev, c)) = self.text[line_start..cur].char_indices().next_back()
+                    && let Some((prev, _)) = self.text[line_start..cur].char_indices().next_back()
                 {
                     self.push_undo();
                     let abs = line_start + prev;
-                    let y = c.to_string();
-                    self.text.drain(abs..cur);
-                    self.cursor = abs;
+                    let (lo, hi) = self.expand_atomic_range(abs, cur);
+                    let y = self.text[lo..hi].to_string();
+                    self.text.drain(lo..hi);
+                    self.cursor = lo;
                     self.yank_register = y.clone();
                     outcome.yanked_osc52 = Some(y);
                 }
@@ -1277,6 +1824,11 @@ impl TextEditor {
         let w = width.max(4);
         let max_rows = max_lines.max(1);
         let cur = clamp_char_boundary(&self.text, self.cursor);
+        let atomic_tokens = if self.atomic_tokens_enabled {
+            parse_atomic_tokens(&self.text)
+        } else {
+            Vec::new()
+        };
 
         let mut chunks: Vec<WrappedEditorChunk> = Vec::new();
         let mut cur_row = 0usize;
@@ -1304,17 +1856,43 @@ impl TextEditor {
             } else {
                 let first_chunk_row = chunks.len();
                 let mut line_spans: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+                let is_break_ws = |rel_byte: usize, ch: char| -> bool {
+                    if !ch.is_whitespace() {
+                        return false;
+                    }
+                    let abs = line_start + rel_byte;
+                    !atomic_tokens.iter().any(|t| abs >= t.start && abs < t.end)
+                };
                 let mut pos = 0usize;
                 while pos < line_slice.len() {
                     let mut hard_end = pos;
                     let mut hard_width = 0usize;
-                    for (off, ch) in line_slice[pos..].char_indices() {
+                    let mut scan = pos;
+                    while scan < line_slice.len() {
+                        let abs = line_start + scan;
+                        if !atomic_tokens.is_empty()
+                            && let Some(tok) = atomic_tokens.iter().find(|t| t.start == abs)
+                        {
+                            let tok_end_rel = tok.end - line_start;
+                            let tok_w = line_slice[scan..tok_end_rel].width();
+                            if hard_width > 0 && hard_width + tok_w > w {
+                                break;
+                            }
+                            if tok_w <= w {
+                                hard_width += tok_w;
+                                scan = tok_end_rel;
+                                hard_end = scan;
+                                continue;
+                            }
+                        }
+                        let ch = line_slice[scan..].chars().next().unwrap();
                         let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
                         if hard_width > 0 && hard_width + ch_w > w {
                             break;
                         }
                         hard_width += ch_w;
-                        hard_end = pos + off + ch.len_utf8();
+                        scan += ch.len_utf8();
+                        hard_end = scan;
                     }
                     if hard_end == line_slice.len() {
                         line_spans.push((
@@ -1326,7 +1904,7 @@ impl TextEditor {
                         break;
                     }
                     let next_ch = line_slice[hard_end..].chars().next().unwrap();
-                    if next_ch.is_whitespace() {
+                    if is_break_ws(hard_end, next_ch) {
                         let ws_end = hard_end + next_ch.len_utf8();
                         line_spans.push((
                             line_start + pos,
@@ -1345,7 +1923,7 @@ impl TextEditor {
                         }
                     } else if let Some((off, ch)) = line_slice[pos..hard_end]
                         .char_indices()
-                        .rfind(|(_, ch)| ch.is_whitespace())
+                        .rfind(|&(off, ch)| is_break_ws(pos + off, ch))
                     {
                         let break_end = pos + off + ch.len_utf8();
                         line_spans.push((
@@ -1795,5 +2373,86 @@ mod tests {
         assert_eq!(ed.pending_op, None);
         assert_eq!(ed.text(), "draft 1\ndraft 2");
         assert_eq!(ed.history_idx, None);
+    }
+
+    #[test]
+    fn atomic_tokens_parse_move_delete_vim_and_undo() {
+        assert_eq!(format_attachment_token("image/png", 1), "[Image 1]");
+        assert_eq!(format_attachment_token("application/pdf", 2), "[PDF 2]");
+        assert_eq!(format_attachment_token("text/plain", 3), "[File 3]");
+
+        let parsed = parse_atomic_tokens("a [Image 1] [PDF 12] [File 0] [Image 12345] [File 3]");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!((parsed[0].id, parsed[0].kind), (1, "Image"));
+        assert_eq!((parsed[1].id, parsed[1].kind), (12, "PDF"));
+        assert_eq!((parsed[2].id, parsed[2].kind), (3, "File"));
+
+        // Single Backspace after token removes entire token.
+        let mut ed = TextEditor::new();
+        ed.set_atomic_tokens_enabled(true);
+        ed.insert_str("hi [Image 1]");
+        ed.push_undo();
+        ed.backspace();
+        assert_eq!(ed.text(), "hi ");
+        assert_eq!(ed.cursor(), 3);
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hi [Image 1]");
+
+        // Single Delete before token removes entire token.
+        ed.cursor = 3;
+        ed.delete_forward();
+        assert_eq!(ed.text(), "hi ");
+        assert_eq!(ed.cursor(), 3);
+        assert!(ed.undo());
+
+        // Left/Right jump across token in one step.
+        ed.cursor = ed.text().len();
+        ed.move_left();
+        assert_eq!(ed.cursor(), 3);
+        ed.move_right();
+        assert_eq!(ed.cursor(), ed.text().len());
+
+        // Ctrl+W deletes whole token cleanly.
+        ed.delete_word_back();
+        assert_eq!(ed.text(), "hi ");
+        assert!(ed.undo());
+
+        // Vim Normal EOL clamps to '[', 'a' appends after ']', 'x'/'dw'/'diw'/Visual delete whole token.
+        ed.set_text("see [Image 1]");
+        ed.enter_normal_mode();
+        assert_eq!(ed.cursor(), 4);
+        ed.handle_vim_key('a');
+        assert_eq!(ed.vim_mode(), VimMode::Insert);
+        assert_eq!(ed.cursor(), ed.text().len());
+        ed.insert_str(" now");
+        assert_eq!(ed.text(), "see [Image 1] now");
+
+        ed.cursor = 4;
+        ed.enter_normal_mode();
+        ed.handle_vim_key('x');
+        assert_eq!(ed.text(), "see  now");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "see [Image 1] now");
+
+        ed.cursor = 4;
+        ed.handle_vim_key('d');
+        ed.handle_vim_key('w');
+        assert_eq!(ed.text(), "see now");
+        assert!(ed.undo());
+
+        ed.cursor = 4;
+        ed.handle_vim_key('d');
+        ed.handle_vim_key('i');
+        ed.handle_vim_key('w');
+        assert_eq!(ed.text(), "see  now");
+        assert!(ed.undo());
+
+        ed.cursor = 4;
+        ed.handle_vim_key('v');
+        ed.handle_vim_key('l');
+        ed.handle_vim_key('d');
+        assert_eq!(ed.text(), "see now");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "see [Image 1] now");
     }
 }
