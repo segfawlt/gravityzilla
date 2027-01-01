@@ -697,28 +697,22 @@ impl AppContext {
         });
     }
 
-    pub(crate) async fn remove_orphan_transcript_if_untrashed(&self, sid: &SessionId) {
-        let should_remove = {
-            let meta = self.meta_store.read();
-            !meta.sessions.contains_key(sid) && !meta.pending_trash.contains(sid)
-        };
-        if should_remove {
-            let _ = self.transcript_store.remove_session_transcript(sid).await;
-        }
-    }
-
     pub async fn append_transcript_if_exists(&self, sid: &SessionId, msgs: &[ChatMessage]) {
-        if msgs.is_empty() {
+        if msgs.is_empty() || !self.meta_store.read().sessions.contains_key(sid) {
             return;
         }
-        {
-            let meta = self.meta_store.read();
-            if !meta.sessions.contains_key(sid) || meta.pending_trash.contains(sid) {
-                return;
-            }
+        let Ok(t_arc) = self.transcript_store.get_or_load(sid).await else {
+            return;
+        };
+        let mut t_guard = t_arc.lock().await;
+        if !self.meta_store.read().sessions.contains_key(sid) {
+            drop(t_guard);
+            self.transcript_store.evict_cached(sid);
+            return;
         }
-        let _ = self.transcript_store.append_messages(sid, msgs).await;
-        self.remove_orphan_transcript_if_untrashed(sid).await;
+        let _ = self
+            .transcript_store
+            .append_messages_locked(sid, &mut t_guard, msgs);
     }
 
     pub fn persist_inbox_snapshot(&self, _inbox: &[ToastRecord]) {

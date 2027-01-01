@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use agy_core::model_catalog::group_models_by_provider;
@@ -454,7 +454,6 @@ pub struct MetaState {
     pub next_focus_seq: u64,
     pub replay: VecDeque<HubEnvelope>,
     pub sessions: BTreeMap<SessionId, SessionMetaEntry>,
-    pub pending_trash: HashSet<SessionId>,
     pub acp_to_session: HashMap<String, SessionId>,
     pub client_msg_dedup: HashMap<SessionId, VecDeque<(String, u64)>>,
     pub tx: broadcast::Sender<HubEnvelope>,
@@ -491,7 +490,6 @@ impl MetaState {
             next_focus_seq: 0,
             replay: VecDeque::with_capacity(MAX_REPLAY_EVENTS),
             sessions: BTreeMap::new(),
-            pending_trash: HashSet::new(),
             acp_to_session: HashMap::new(),
             client_msg_dedup: HashMap::new(),
             tx,

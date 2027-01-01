@@ -677,7 +677,7 @@ impl AppContext {
             meta_cut
         else {
             drop(t_guard);
-            self.remove_orphan_transcript_if_untrashed(&sid).await;
+            self.transcript_store.evict_cached(&sid);
             return Err(CoordinatorErr::not_found());
         };
         let page = match t_guard.snapshot_page(limit, before_id.filter(|s| !s.is_empty())) {
@@ -801,9 +801,6 @@ impl AppContext {
             let (child_pid, gw_cancel_tx) = abort_session_runtime(self, &sid);
             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
             meta.remove_session(&sid);
-            if should_trash {
-                meta.pending_trash.insert(sid.clone());
-            }
             let _ = TriageDag::prune_on_archive_or_delete(&mut meta, &sid, now);
 
             meta.emit(HubPayload::SessionRemoved {
@@ -872,7 +869,6 @@ impl AppContext {
                     let toast_now = now_ms();
                     let undo_inbox = {
                         let mut meta = self.meta_store.write();
-                        meta.pending_trash.remove(&sid);
                         let undo_token = meta.alloc_id("undo");
                         let ev = meta.toast_engine.register_undo_delete(
                             &id,
@@ -891,7 +887,6 @@ impl AppContext {
                     let toast_now = now_ms();
                     let err_inbox = {
                         let mut meta = self.meta_store.write();
-                        meta.pending_trash.remove(&sid);
                         let tid = meta.alloc_id("tst");
                         let ev = meta.toast_engine.upsert(ToastRecord {
                             id: tid,

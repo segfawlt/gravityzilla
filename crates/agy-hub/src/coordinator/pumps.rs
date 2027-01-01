@@ -161,10 +161,17 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             dirty_turns = true;
                         }
                         if dirty_turns {
-                            let state = t_guard.to_persisted_turn_state();
-                            let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                            if !ctx.meta_store.read().sessions.contains_key(&sid) {
+                                drop(t_guard);
+                                ctx.transcript_store.evict_cached(&sid);
+                            } else {
+                                let state = t_guard.to_persisted_turn_state();
+                                let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                                drop(t_guard);
+                            }
+                        } else {
+                            drop(t_guard);
                         }
-                        drop(t_guard);
                     }
                     let (persisted, sync_poteto_target) = {
                         let mut meta = ctx.meta_store.write();
@@ -246,9 +253,14 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     {
                         let mut t_guard = t_arc.lock().await;
                         if t_guard.needs_fallback_context {
-                            t_guard.needs_fallback_context = false;
-                            let state = t_guard.to_persisted_turn_state();
-                            let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                            if !ctx.meta_store.read().sessions.contains_key(&sid) {
+                                drop(t_guard);
+                                ctx.transcript_store.evict_cached(&sid);
+                            } else {
+                                t_guard.needs_fallback_context = false;
+                                let state = t_guard.to_persisted_turn_state();
+                                let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                            }
                         }
                     }
                 }
@@ -477,7 +489,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     };
                     drop(t_guard);
                     if removed {
-                        ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                        ctx.transcript_store.evict_cached(&sid);
                     }
                 }
                 AcpWorkerEvent::ToolCallUpsert {
@@ -540,7 +552,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     };
                     if removed {
                         drop(t_guard);
-                        ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                        ctx.transcript_store.evict_cached(&sid);
                     } else {
                         let _ = ctx
                             .transcript_store
@@ -890,7 +902,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         outcome_opt
                     else {
                         if !ctx.meta_store.read().sessions.contains_key(&sid) {
-                            ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                            ctx.transcript_store.evict_cached(&sid);
                         }
                         continue;
                     };
@@ -1302,7 +1314,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                     };
                     drop(t_guard);
                     if removed {
-                        ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                        ctx.transcript_store.evict_cached(&sid);
                     }
                 }
                 GwEvent::StatusUpdated { session_id, status } => {
@@ -1387,7 +1399,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                     };
                     if removed {
                         drop(t_guard);
-                        ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                        ctx.transcript_store.evict_cached(&sid);
                     } else {
                         let _ = ctx
                             .transcript_store
@@ -1588,7 +1600,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
 
                     let Some((_, persisted)) = persisted_opt else {
                         if !ctx.meta_store.read().sessions.contains_key(&sid) {
-                            ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+                            ctx.transcript_store.evict_cached(&sid);
                         }
                         continue;
                     };
@@ -1874,7 +1886,7 @@ async fn finalize_acp_failure_locked(
         outcome_opt
     else {
         if !ctx.meta_store.read().sessions.contains_key(&sid) {
-            ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+            ctx.transcript_store.evict_cached(&sid);
         }
         return;
     };

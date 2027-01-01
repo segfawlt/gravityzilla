@@ -6669,8 +6669,8 @@ async fn delete_moves_non_empty_to_trash_emits_undo_after_bundle_and_restores() 
 }
 
 #[tokio::test]
-async fn pending_trash_blocks_orphan_transcript_removal_and_append() {
-    let paths = temp_paths("pending-trash-guard");
+async fn removed_session_readers_and_late_appends_preserve_disk_transcript() {
+    let paths = temp_paths("removed-transcript-preserve");
     let ctx = AppContext::new(
         &paths,
         Arc::new(MockTailscale::new(Some("owner@example.com"))),
@@ -6683,8 +6683,6 @@ async fn pending_trash_blocks_orphan_transcript_removal_and_append() {
     fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
     fs::write(&jsonl, b"{\"id\":\"keep\"}\n").unwrap();
 
-    ctx.meta_store.write().pending_trash.insert(sid.clone());
-    ctx.remove_orphan_transcript_if_untrashed(&sid).await;
     let extra = ChatMessage {
         id: "m-late".into(),
         role: MessageRole::Assistant,
@@ -6695,12 +6693,17 @@ async fn pending_trash_blocks_orphan_transcript_removal_and_append() {
         is_recovered: false,
         telemetry: None,
     };
+    let err = ctx
+        .get_session_detail_op(sid.as_str(), Some(50), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::coordinator::CoordinatorErr::Json(http::StatusCode::NOT_FOUND, _)
+    ));
     ctx.append_transcript_if_exists(&sid, &[extra]).await;
+    ctx.transcript_store.evict_cached(&sid);
     assert_eq!(fs::read(&jsonl).unwrap(), b"{\"id\":\"keep\"}\n");
-
-    ctx.meta_store.write().pending_trash.remove(&sid);
-    ctx.remove_orphan_transcript_if_untrashed(&sid).await;
-    assert!(!jsonl.exists());
 
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
