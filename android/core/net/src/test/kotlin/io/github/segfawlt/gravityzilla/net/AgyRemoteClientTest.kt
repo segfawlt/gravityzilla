@@ -4,6 +4,7 @@ import io.github.segfawlt.gravityzilla.wire.CasOutcome
 import io.github.segfawlt.gravityzilla.wire.CreateSessionRequest
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
+import io.github.segfawlt.gravityzilla.wire.PatchSessionModelRequest
 import io.github.segfawlt.gravityzilla.wire.PatchTriageRequest
 import io.github.segfawlt.gravityzilla.wire.SessionId
 import io.github.segfawlt.gravityzilla.wire.TriState
@@ -196,6 +197,52 @@ class AgyRemoteClientTest {
             "Expected SerializationException on malformed HTTP 200 CAS body, got: $result",
             result.exceptionOrNull() is kotlinx.serialization.SerializationException,
         )
+    }
+
+    @Test
+    fun patchModelDecodes409ConflictWithLatestAndQuotaZeroWithoutLatest() = runBlocking {
+        val client = AgyRemoteClient(server.url("/").toString())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(409)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"rev_mismatch","latest":{"id":"sess-1","rev":25,"title":"T","repo_group":"gz","cwd":"/tmp"}}"""),
+        )
+        val revErr = runCatching {
+            client.patchModel("sess-1", PatchSessionModelRequest(expectedRev = 8L, modelId = "m2"))
+        }.exceptionOrNull() as AgyHttpException.Conflict
+        assertEquals(409, revErr.statusCode)
+        assertEquals("rev_mismatch", revErr.errorCode)
+        assertEquals(25L, revErr.latest?.rev)
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(409)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"quota_zero","model_id":"m2"}"""),
+        )
+        val quotaErr = runCatching {
+            client.patchModel("sess-1", PatchSessionModelRequest(expectedRev = 25L, modelId = "m2"))
+        }.exceptionOrNull() as AgyHttpException.Conflict
+        assertEquals(409, quotaErr.statusCode)
+        assertEquals("quota_zero", quotaErr.errorCode)
+        assertEquals(null, quotaErr.latest)
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(409)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"proxy conflict"},"reason":["nested"]}"""),
+        )
+        val nestedErr = runCatching {
+            client.patchModel("sess-1", PatchSessionModelRequest(expectedRev = 25L, modelId = "m2"))
+        }.exceptionOrNull() as AgyHttpException.Conflict
+        assertEquals(409, nestedErr.statusCode)
+        assertEquals(null, nestedErr.errorCode)
+        assertEquals(null, nestedErr.latest)
+        assertEquals("PATCH", server.takeRequest().method)
     }
 }
 

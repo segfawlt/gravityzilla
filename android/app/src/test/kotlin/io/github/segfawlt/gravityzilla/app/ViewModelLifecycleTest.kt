@@ -35,6 +35,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -88,6 +89,18 @@ class ViewModelLifecycleTest {
     @Volatile
     private var btwDelayMs: Long = 0L
 
+    @Volatile
+    private var failNextBtwPrompt404: Boolean = false
+
+    @Volatile
+    private var failNextModelRevMismatchAt: Long? = null
+
+    @Volatile
+    private var failNextModelQuotaZero: Boolean = false
+
+    @Volatile
+    private var detailDelayMs: Long = 0L
+
     @Before
     fun setUp() {
         readCalls.clear()
@@ -110,6 +123,10 @@ class ViewModelLifecycleTest {
         detailBtwTabsOverride = null
         toastActionStatusCode = 200
         btwDelayMs = 0L
+        failNextBtwPrompt404 = false
+        failNextModelRevMismatchAt = null
+        failNextModelQuotaZero = false
+        detailDelayMs = 0L
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
@@ -182,9 +199,17 @@ class ViewModelLifecycleTest {
                             request.body.readUtf8(),
                         )
                         btwActionCalls.add(parsed)
+                        if (parsed is BtwActionRequest.Prompt && failNextBtwPrompt404) {
+                            failNextBtwPrompt404 = false
+                            return MockResponse().setResponseCode(404).setBody("{}")
+                        }
+                        val tabId = when (parsed) {
+                            is BtwActionRequest.Prompt -> parsed.tabId
+                            else -> "btw-new-1"
+                        }
                         val tab = BtwTab(
-                            id = "btw-new-1",
-                            index = 0,
+                            id = tabId,
+                            index = 1,
                             modelName = "gemini",
                             messages = emptyList(),
                             working = parsed is BtwActionRequest.Prompt,
@@ -209,6 +234,23 @@ class ViewModelLifecycleTest {
                             request.body.readUtf8(),
                         )
                         modelPatchCalls.add("sess-1" to parsed)
+                        if (failNextModelQuotaZero) {
+                            failNextModelQuotaZero = false
+                            return MockResponse()
+                                .setResponseCode(409)
+                                .setBody("""{"error":"quota_zero","model_id":"${parsed.modelId.orEmpty()}"}""")
+                        }
+                        val mismatchRev = failNextModelRevMismatchAt
+                        if (mismatchRev != null && parsed.expectedRev != mismatchRev) {
+                            failNextModelRevMismatchAt = null
+                            mockSessionRev.set(mismatchRev)
+                            val modeStr = (lastPatchedMode ?: sessionModeOverride ?: PermissionMode.AUTO).name.lowercase()
+                            return MockResponse()
+                                .setResponseCode(409)
+                                .setBody(
+                                    """{"error":"rev_mismatch","latest":{"id":"sess-1","rev":$mismatchRev,"title":"Auth refactor","repo_group":"gravityzilla","cwd":"/tmp","mode":"$modeStr","triage":{"rev":4,"cluster":"mobile"}}}""",
+                                )
+                        }
                         parsed.mode?.let { lastPatchedMode = it }
                         val modeStr = (lastPatchedMode ?: sessionModeOverride ?: PermissionMode.AUTO).name.lowercase()
                         val rev = mockSessionRev.incrementAndGet()
@@ -274,10 +316,15 @@ class ViewModelLifecycleTest {
                             summary = adjSummary,
                             btwTabs = detailBtwTabsOverride ?: rawDet.btwTabs,
                         )
-                        MockResponse()
+                        val detailMock = MockResponse()
                             .setResponseCode(200)
                             .setHeader("x-agy-snapshot-seq", "$activeEpoch:$activeSnapshotSeq")
                             .setBody(AgyWireJson.encodeToString(SessionDetailEnvelope.serializer(), detail))
+                        if (detailDelayMs > 0L) {
+                            detailMock.setBodyDelay(detailDelayMs, TimeUnit.MILLISECONDS)
+                        } else {
+                            detailMock
+                        }
                     }
 
                     path.startsWith("/v1/events") -> {
@@ -1435,6 +1482,101 @@ class ViewModelLifecycleTest {
         waitUntil { readCalls.size == initialReads + 1 }
         assertEquals(activeSnapshotSeq + 5L, readCalls.last().upToSeq)
         waitUntil { coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.unreadDone == false }
+        coordinator.close()
+    }
+
+    @Test
+    fun patchSessionModelOn409RevMismatchRefreshesLatestAndRetriesOnceCleanly() {
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1") &&
+                readCalls.isNotEmpty()
+        }
+
+        failNextModelRevMismatchAt = 25L
+        coordinator.patchSessionModel(modelId = "gemini-2.5-pro")
+        waitUntil {
+            modelPatchCalls.size == 2 &&
+                coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.rev == 26L
+        }
+        assertEquals(25L, modelPatchCalls[1].second.expectedRev)
+        assertNull(coordinator.uiState.value.snackbarMessage)
+
+        failNextModelQuotaZero = true
+        coordinator.patchSessionModel(modelId = "gemini-2.5-pro")
+        waitUntil {
+            modelPatchCalls.size == 3 &&
+                coordinator.uiState.value.snackbarMessage?.contains("quota_zero") == true
+        }
+        assertFalse(coordinator.uiState.value.replica.sessions.containsKey(SessionId("")))
+        Thread.sleep(150L)
+        assertEquals(3, modelPatchCalls.size)
+        coordinator.close()
+    }
+
+    @Test
+    fun submitBtwPromptBeforeHydrationHydratesExistingTabWithoutSpawningDuplicate() {
+        detailBtwTabsOverride = listOf(
+            BtwTab(id = "btw-1", index = 1, modelName = "gemini", messages = emptyList(), working = false),
+        )
+        detailDelayMs = 250L
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil { coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE }
+        assertNull(coordinator.uiState.value.replica.activeDetail)
+
+        coordinator.updateBtwDraft("Ask early")
+        coordinator.submitBtwPrompt()
+        waitUntil {
+            btwActionCalls.size == 1 &&
+                coordinator.uiState.value.currentBtwDraft() == ""
+        }
+        val prompt = btwActionCalls.single() as BtwActionRequest.Prompt
+        assertEquals("btw-1", prompt.tabId)
+        assertEquals("Ask early", prompt.text)
+        val tab = coordinator.uiState.value.replica.activeDetail?.btwTabs?.single()
+        assertEquals("btw-1", tab?.id)
+        assertEquals(true, tab?.working)
+        coordinator.close()
+    }
+
+    @Test
+    fun runBtwActionPromptRecoversFrom404StaleTabWithoutLosingDraft() {
+        detailBtwTabsOverride = listOf(
+            BtwTab(id = "btw-2", index = 2, modelName = "gemini", messages = emptyList(), working = false),
+        )
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1")
+        }
+
+        failNextBtwPrompt404 = true
+        coordinator.updateBtwDraft("Recover me")
+        coordinator.runBtwAction(
+            BtwActionRequest.Prompt(tabId = "btw-1", text = "Recover me"),
+            submittedDraft = "Recover me",
+        )
+        waitUntil { btwActionCalls.size == 2 }
+        assertEquals("btw-1", (btwActionCalls[0] as BtwActionRequest.Prompt).tabId)
+        assertEquals("btw-2", (btwActionCalls[1] as BtwActionRequest.Prompt).tabId)
+        waitUntil {
+            coordinator.uiState.value.currentBtwDraft() == "" &&
+                coordinator.uiState.value.replica.activeDetail?.activeBtwTab == "btw-2"
+        }
+        assertNull(coordinator.uiState.value.snackbarMessage)
         coordinator.close()
     }
 }

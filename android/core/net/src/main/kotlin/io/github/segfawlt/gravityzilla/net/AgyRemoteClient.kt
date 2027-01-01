@@ -36,6 +36,7 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
@@ -61,6 +62,11 @@ sealed class AgyHttpException(
     class TailscaleIdentityRejected(msg: String) : AgyHttpException(403, msg)
     class TailscaleUnavailable(msg: String) : AgyHttpException(503, msg)
     class NotFound(msg: String) : AgyHttpException(404, msg)
+    class Conflict(
+        msg: String,
+        val errorCode: String? = null,
+        val latest: SessionSummaryLite? = null,
+    ) : AgyHttpException(409, msg)
     class HttpStatus(code: Int, msg: String) : AgyHttpException(code, msg)
 }
 
@@ -445,13 +451,32 @@ class AgyRemoteClient(
     }
 
     private fun classifyError(code: Int, rawBody: String): AgyHttpException {
-        val serverErr = runCatching {
-            AgyWireJson.parseToJsonElement(rawBody).jsonObject["error"]?.jsonPrimitive?.content
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: rawBody.take(200).ifBlank { "HTTP $code" }
+        val parsedObj = runCatching {
+            AgyWireJson.parseToJsonElement(rawBody).jsonObject
+        }.getOrNull()
+        val errorCode = runCatching { parsedObj?.get("error")?.jsonPrimitive?.contentOrNull }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        val reason = runCatching { parsedObj?.get("reason")?.jsonPrimitive?.contentOrNull }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        val serverErr = errorCode ?: reason ?: rawBody.take(200).ifBlank { "HTTP $code" }
 
         return when (code) {
             403 -> AgyHttpException.TailscaleIdentityRejected(serverErr)
             404 -> AgyHttpException.NotFound(serverErr)
+            409 -> {
+                val latest = parsedObj?.get("latest")?.let { latestEl ->
+                    runCatching {
+                        AgyWireJson.decodeFromJsonElement(SessionSummaryLite.serializer(), latestEl)
+                    }.getOrNull()?.takeIf { it.id.value.isNotBlank() }
+                }
+                val msg = when {
+                    errorCode != null && reason != null && errorCode != reason -> "$errorCode: $reason"
+                    else -> serverErr
+                }
+                AgyHttpException.Conflict(msg = msg, errorCode = errorCode, latest = latest)
+            }
             503 -> AgyHttpException.TailscaleUnavailable(serverErr)
             else -> AgyHttpException.HttpStatus(code, serverErr)
         }

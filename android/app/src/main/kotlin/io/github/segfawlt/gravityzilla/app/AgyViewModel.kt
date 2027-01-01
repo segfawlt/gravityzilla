@@ -837,18 +837,44 @@ class AgySessionCoordinator(
         scope.launch {
             val summary = replicaStore.current().sessions[entry.sessionId]
             if (summary != null && summary.mode == PermissionMode.DEFAULT) {
-                runCatching {
-                    remote.patchModel(
+                try {
+                    val updated = remote.patchModel(
                         entry.sessionId.value,
                         PatchSessionModelRequest(expectedRev = summary.rev, mode = PermissionMode.AUTO),
                     )
-                }.onSuccess { updated ->
                     if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                         replicaStore.updateSummary(updated)
                         _uiState.update { it.copy(replica = replicaStore.current()) }
                     }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: AgyHttpException.Conflict) {
+                    val latest = err.latest
+                    if (latest != null && synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        replicaStore.updateSummary(latest)
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
+                        if (err.errorCode == "rev_mismatch" && latest.mode == PermissionMode.DEFAULT) {
+                            runCatching {
+                                remote.patchModel(
+                                    entry.sessionId.value,
+                                    PatchSessionModelRequest(expectedRev = latest.rev, mode = PermissionMode.AUTO),
+                                )
+                            }.onSuccess { retried ->
+                                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                                    replicaStore.updateSummary(retried)
+                                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                                }
+                            }.onFailure { retryErr ->
+                                if (retryErr is CancellationException) throw retryErr
+                                val retryLatest = (retryErr as? AgyHttpException.Conflict)?.latest
+                                if (retryLatest != null && synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                                    replicaStore.updateSummary(retryLatest)
+                                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
                 }
             }
             if (synchronized(connectionLock) { !isCurrentLocked(gen, remote, epoch) }) return@launch
@@ -936,18 +962,53 @@ class AgySessionCoordinator(
             forceInterruptExpectedSeq = if (forceInterrupt) snap.lastSeq else null,
         )
         scope.launch {
-            runCatching { remote.patchModel(sid.value, req) }
-                .onSuccess { updated ->
-                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
-                    replicaStore.updateSummary(updated)
+            try {
+                val updated = remote.patchModel(sid.value, req)
+                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                replicaStore.updateSummary(updated)
+                _uiState.update { it.copy(replica = replicaStore.current()) }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: AgyHttpException.Conflict) {
+                val latest = err.latest
+                if (latest != null && synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    replicaStore.updateSummary(latest)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
-                .onFailure { err ->
-                    if (err is CancellationException) throw err
-                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
-                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
+                if (err.errorCode == "rev_mismatch" && latest != null && !forceInterrupt) {
+                    val retryReq = req.copy(
+                        expectedRev = latest.rev,
+                        mode = mode ?: PermissionMode.AUTO.takeIf { latest.mode == PermissionMode.DEFAULT },
+                    )
+                    try {
+                        val retried = remote.patchModel(sid.value, retryReq)
+                        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                        replicaStore.updateSummary(retried)
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
+                    } catch (retryErr: CancellationException) {
+                        throw retryErr
+                    } catch (retryErr: AgyHttpException.Conflict) {
+                        val retryLatest = retryErr.latest
+                        if (retryLatest != null && synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                            replicaStore.updateSummary(retryLatest)
+                            _uiState.update { it.copy(replica = replicaStore.current()) }
+                        }
+                        if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                            _uiState.update { it.copy(snackbarMessage = retryErr.message ?: "Model update failed") }
+                        }
+                    } catch (retryErr: Throwable) {
+                        if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                            _uiState.update { it.copy(snackbarMessage = retryErr.message ?: "Model update failed") }
+                        }
                     }
+                } else if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
                 }
+            } catch (err: Throwable) {
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
+                }
+            }
         }
     }
 
@@ -1400,37 +1461,71 @@ class AgySessionCoordinator(
             ?.takeIf { id -> detail.btwTabs.any { it.id == id } }
             ?: detail?.btwTabs?.firstOrNull()?.id
 
-        if (existingTabId != null) {
+        if (detail != null && existingTabId != null) {
             if (trimmed.isNotEmpty()) {
                 runBtwAction(BtwActionRequest.Prompt(tabId = existingTabId, text = trimmed), submittedDraft = rawDraft)
             }
             return
         }
-        if (trimmed.isEmpty()) {
+        if (detail != null && trimmed.isEmpty()) {
             runBtwAction(BtwActionRequest.NewTab())
             return
         }
-        val (gen, remote) = synchronized(connectionLock) {
-            connectionGen to (client ?: return)
+        if (detail == null && trimmed.isEmpty()) {
+            return
+        }
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            Triple(connectionGen, client ?: return, replicaStore.current().hubEpoch)
         }
         if (!btwSubmittingSessions.add(sid)) return
         scope.launch {
             try {
-                val versionBeforeCreate = replicaStore.btwStateVersion()
-                val created = remote.btwAction(sid.value, BtwActionRequest.NewTab())
-                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
-                if (replicaStore.updateBtwTabsIfUnchanged(sid, created.tabs, created.activeTab, versionBeforeCreate)) {
-                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                val targetTabId = if (detail == null) {
+                    synchronized(connectionLock) { hydrationJob }?.join()
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                    var hydratedDetail = replicaStore.current().activeDetail?.takeIf { it.summary.id == sid }
+                    if (hydratedDetail == null) {
+                        val tok = synchronized(connectionLock) {
+                            if (!isCurrentLocked(gen, remote, epoch) || _uiState.value.viewedSessionId != sid) {
+                                null
+                            } else {
+                                ++hydrationToken
+                            }
+                        } ?: return@launch
+                        hydrateSessionInternal(
+                            sid,
+                            expectedGen = gen,
+                            expectedRemote = remote,
+                            expectedHydrationToken = tok,
+                        )
+                        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                        hydratedDetail = replicaStore.current().activeDetail?.takeIf { it.summary.id == sid }
+                            ?: return@launch
+                    }
+                    hydratedDetail.activeBtwTab
+                        ?.takeIf { id -> hydratedDetail.btwTabs.any { it.id == id } }
+                        ?: hydratedDetail.btwTabs.firstOrNull()?.id
+                        ?: createNewBtwTab(gen, remote, epoch, sid)
+                } else {
+                    createNewBtwTab(gen, remote, epoch, sid)
                 }
-                val newTabId = created.activeTab ?: created.tabs.lastOrNull()?.id
-                    ?: error("Failed to create /btw tab")
                 val versionBeforePrompt = replicaStore.btwStateVersion()
-                val resp = remote.btwAction(
-                    sid.value,
-                    BtwActionRequest.Prompt(tabId = newTabId, text = trimmed),
-                )
-                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
-                if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, versionBeforePrompt)) {
+                val (resp, expectedVersion) = try {
+                    remote.btwAction(
+                        sid.value,
+                        BtwActionRequest.Prompt(tabId = targetTabId, text = trimmed),
+                    ) to versionBeforePrompt
+                } catch (err: AgyHttpException.NotFound) {
+                    recoverBtwPromptAfterNotFound(
+                        gen,
+                        remote,
+                        epoch,
+                        sid,
+                        BtwActionRequest.Prompt(tabId = targetTabId, text = trimmed),
+                    )
+                }
+                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, expectedVersion)) {
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
                 mutatedBtwDraftIds.add(sid.value)
@@ -1446,7 +1541,7 @@ class AgySessionCoordinator(
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Throwable) {
-                if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                     _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
                 }
             } finally {
@@ -1455,51 +1550,112 @@ class AgySessionCoordinator(
         }
     }
 
+    private suspend fun createNewBtwTab(
+        gen: Long,
+        remote: AgyRemoteClient,
+        epoch: Long,
+        sid: SessionId,
+    ): String {
+        val versionBeforeCreate = replicaStore.btwStateVersion()
+        val created = remote.btwAction(sid.value, BtwActionRequest.NewTab())
+        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+            throw CancellationException("Connection superseded during /btw tab creation")
+        }
+        if (replicaStore.updateBtwTabsIfUnchanged(sid, created.tabs, created.activeTab, versionBeforeCreate)) {
+            _uiState.update { it.copy(replica = replicaStore.current()) }
+        }
+        val liveDetail = replicaStore.current().activeDetail?.takeIf { it.summary.id == sid }
+        return created.activeTab
+            ?: created.tabs.lastOrNull()?.id
+            ?: liveDetail?.activeBtwTab?.takeIf { id -> liveDetail.btwTabs.any { it.id == id } }
+            ?: liveDetail?.btwTabs?.lastOrNull()?.id
+            ?: error("Failed to create /btw tab")
+    }
+
+    private suspend fun recoverBtwPromptAfterNotFound(
+        gen: Long,
+        remote: AgyRemoteClient,
+        epoch: Long,
+        sid: SessionId,
+        prompt: BtwActionRequest.Prompt,
+    ): Pair<io.github.segfawlt.gravityzilla.wire.BtwActionResponse, Long> {
+        val versionBeforeFetch = replicaStore.btwStateVersion()
+        val fetched = remote.getSession(sid.value, limit = 80)
+        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+            throw CancellationException("Connection superseded during /btw recovery")
+        }
+        replicaStore.updateSummary(fetched.envelope.summary)
+        replicaStore.updateBtwTabsIfUnchanged(
+            sid,
+            fetched.envelope.btwTabs,
+            fetched.envelope.activeBtwTab,
+            versionBeforeFetch,
+        )
+        _uiState.update { it.copy(replica = replicaStore.current()) }
+        val liveDetail = replicaStore.current().activeDetail?.takeIf { it.summary.id == sid }
+        val tabsSource = liveDetail?.btwTabs ?: fetched.envelope.btwTabs
+        val activeTabSource = if (liveDetail != null) liveDetail.activeBtwTab else fetched.envelope.activeBtwTab
+        val recoveredTabId = activeTabSource
+            ?.takeIf { id -> tabsSource.any { it.id == id } }
+            ?: tabsSource.firstOrNull()?.id
+            ?: createNewBtwTab(gen, remote, epoch, sid)
+        val versionBeforeRetry = replicaStore.btwStateVersion()
+        return remote.btwAction(sid.value, prompt.copy(tabId = recoveredTabId)) to versionBeforeRetry
+    }
+
     fun runBtwAction(action: BtwActionRequest, submittedDraft: String? = null) {
-        val (gen, remote) = synchronized(connectionLock) {
-            connectionGen to (client ?: return)
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            Triple(connectionGen, client ?: return, replicaStore.current().hubEpoch)
         }
         val sid = _uiState.value.viewedSessionId ?: return
         val versionBefore = replicaStore.btwStateVersion()
         scope.launch {
-            runCatching { remote.btwAction(sid.value, action) }
-                .onSuccess { resp ->
-                    if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
-                    if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, versionBefore)) {
-                        _uiState.update { it.copy(replica = replicaStore.current()) }
-                    }
+            try {
+                val (resp, expectedVersion) = try {
+                    remote.btwAction(sid.value, action) to versionBefore
+                } catch (err: AgyHttpException.NotFound) {
                     if (action is BtwActionRequest.Prompt) {
-                        mutatedBtwDraftIds.add(sid.value)
-                        _uiState.update { cur ->
-                            val nextDrafts = if (submittedDraft == null || cur.btwDrafts[sid.value] == submittedDraft) {
-                                cur.btwDrafts - sid.value
-                            } else {
-                                cur.btwDrafts
-                            }
-                            cur.copy(btwDrafts = nextDrafts)
-                        }
-                        scheduleDraftPersist()
-                    }
-                    resp.summaryText?.takeIf { it.isNotBlank() }?.let { summary ->
-                        _uiState.update { it.copy(btwSummaryNotice = summary) }
-                    }
-                    resp.promotedSession?.let { promoted ->
-                        replicaStore.updateSummary(promoted)
-                        _uiState.update {
-                            it.copy(
-                                replica = replicaStore.current(),
-                                snackbarMessage = "Promoted /btw tab to \"${promoted.title}\"",
-                            )
-                        }
-                        selectSession(promoted.id)
+                        recoverBtwPromptAfterNotFound(gen, remote, epoch, sid, action)
+                    } else {
+                        throw err
                     }
                 }
-                .onFailure { err ->
-                    if (err is CancellationException) throw err
-                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
-                        _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
-                    }
+                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+                if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, expectedVersion)) {
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
+                if (action is BtwActionRequest.Prompt) {
+                    mutatedBtwDraftIds.add(sid.value)
+                    _uiState.update { cur ->
+                        val nextDrafts = if (submittedDraft == null || cur.btwDrafts[sid.value] == submittedDraft) {
+                            cur.btwDrafts - sid.value
+                        } else {
+                            cur.btwDrafts
+                        }
+                        cur.copy(btwDrafts = nextDrafts)
+                    }
+                    scheduleDraftPersist()
+                }
+                resp.summaryText?.takeIf { it.isNotBlank() }?.let { summary ->
+                    _uiState.update { it.copy(btwSummaryNotice = summary) }
+                }
+                resp.promotedSession?.let { promoted ->
+                    replicaStore.updateSummary(promoted)
+                    _uiState.update {
+                        it.copy(
+                            replica = replicaStore.current(),
+                            snackbarMessage = "Promoted /btw tab to \"${promoted.title}\"",
+                        )
+                    }
+                    selectSession(promoted.id)
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
+                }
+            }
         }
     }
 
