@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agy_protocol::session::{SessionPhase, SessionSummaryLite};
+use agy_protocol::wire::{BrowseDirEntryDto, BrowseDirPreviewDto, BrowseFoldersResponse};
 pub use agy_protocol::wire::{
     FolderCandidateDto as FolderCandidate, FolderSourceDto as FolderSource, LaunchCwdAction,
     ParsedFolderInput, expand_folder_query_path, format_display_path as format_lexical_display_path,
@@ -34,6 +35,9 @@ pub const PROJECT_MARKERS: &[&str] = &[
 
 const MAX_PATH_EXPAND_ENTRIES: usize = 50;
 const MAX_RECENT_TITLES: usize = 4;
+const MAX_BROWSE_ENTRIES: usize = 500;
+const MAX_PREVIEW_CHILDREN: usize = 50;
+const MAX_MARKER_SCAN_ENTRIES: usize = 200;
 
 pub fn normalize_clean_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
@@ -199,11 +203,7 @@ fn push_root_subdirs(
     added
 }
 
-pub fn discover_project_folders(
-    current_cwd: &str,
-    sessions: &[SessionSummaryLite],
-    home: Option<&Path>,
-) -> Vec<FolderCandidate> {
+fn build_session_stats_map(sessions: &[SessionSummaryLite]) -> HashMap<PathBuf, SessionStats> {
     let mut stats_map: HashMap<PathBuf, SessionStats> = HashMap::new();
     for s in sessions {
         if s.cwd.is_empty() {
@@ -224,6 +224,15 @@ pub fn discover_project_folders(
             entry.titles.push((s.updated_at_ms, title.to_string()));
         }
     }
+    stats_map
+}
+
+pub fn discover_project_folders(
+    current_cwd: &str,
+    sessions: &[SessionSummaryLite],
+    home: Option<&Path>,
+) -> Vec<FolderCandidate> {
+    let stats_map = build_session_stats_map(sessions);
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<FolderCandidate> = Vec::new();
@@ -438,6 +447,237 @@ pub fn filter_and_augment_folders(
     }
 
     out
+}
+
+fn friendly_dir_error(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::NotFound => "folder not found".to_string(),
+        _ => err.to_string(),
+    }
+}
+
+fn list_browse_entries(
+    dir: &Path,
+    show_hidden: bool,
+    force_include_name: Option<&str>,
+    home: Option<&Path>,
+    stats_map: &HashMap<PathBuf, SessionStats>,
+) -> (Vec<BrowseDirEntryDto>, bool, Option<String>, bool) {
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => return (Vec::new(), false, Some(friendly_dir_error(&err)), false),
+    };
+
+    let mut raw_entries: Vec<(String, String, PathBuf, bool)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') && force_include_name != Some(name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if !fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let is_symlink = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        raw_entries.push((name.to_lowercase(), name, path, is_symlink));
+    }
+
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let truncated = raw_entries.len() > MAX_BROWSE_ENTRIES;
+    if truncated {
+        raw_entries.truncate(MAX_BROWSE_ENTRIES);
+    }
+    let scan_markers = raw_entries.len() <= MAX_MARKER_SCAN_ENTRIES;
+
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for (_, name, path, is_symlink) in raw_entries {
+        let cwd = path.display().to_string();
+        let display_path = format_display_path(&cwd, home);
+        let stats_key = if is_symlink {
+            normalize_clean_path(&path)
+        } else {
+            dir.join(&name)
+        };
+        let (session_count, last_modified_ms, recent_titles) = match stats_map.get(&stats_key) {
+            Some(st) => (st.session_count, st.last_modified_ms, st.recent_titles()),
+            None => (0, 0, Vec::new()),
+        };
+        let markers = if scan_markers {
+            detect_project_markers(&path)
+        } else {
+            Vec::new()
+        };
+        out.push(BrowseDirEntryDto {
+            path: cwd,
+            display_path,
+            name,
+            is_symlink,
+            session_count,
+            last_modified_ms,
+            recent_titles,
+            markers,
+        });
+    }
+    (out, true, None, truncated)
+}
+
+fn build_dir_preview(
+    target: &Path,
+    show_hidden: bool,
+    home: Option<&Path>,
+    stats_map: &HashMap<PathBuf, SessionStats>,
+) -> BrowseDirPreviewDto {
+    let lex = normalize_lexical_path(target);
+    let norm = normalize_clean_path(target);
+    let path_str = lex.display().to_string();
+    let display_path = format_display_path(&path_str, home);
+    let name = dir_name_or_display(&lex, &display_path);
+    let (session_count, last_modified_ms, recent_titles) = match stats_map.get(&norm) {
+        Some(st) => (st.session_count, st.last_modified_ms, st.recent_titles()),
+        None => (0, 0, Vec::new()),
+    };
+    let markers = detect_project_markers(&norm);
+
+    let (child_dirs, child_total, truncated, readable, error) = match fs::read_dir(&norm) {
+        Ok(rd) => {
+            let mut names: Vec<(String, String)> = Vec::new();
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if !show_hidden && fname.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if !fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                names.push((fname.to_lowercase(), fname));
+            }
+            names.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let total = names.len();
+            let trunc = total > MAX_PREVIEW_CHILDREN;
+            if trunc {
+                names.truncate(MAX_PREVIEW_CHILDREN);
+            }
+            let dirs = names.into_iter().map(|(_, n)| n).collect();
+            (dirs, total, trunc, true, None)
+        }
+        Err(err) => (Vec::new(), 0, false, false, Some(friendly_dir_error(&err))),
+    };
+
+    BrowseDirPreviewDto {
+        path: path_str,
+        display_path,
+        name,
+        readable,
+        error,
+        child_dirs,
+        child_total,
+        truncated,
+        session_count,
+        last_modified_ms,
+        recent_titles,
+        markers,
+    }
+}
+
+pub fn browse_directory(
+    raw_path: Option<&str>,
+    show_hidden: bool,
+    preview_path: Option<&str>,
+    preview_only: bool,
+    fallback_cwd: &str,
+    sessions: &[SessionSummaryLite],
+    home: Option<&Path>,
+) -> BrowseFoldersResponse {
+    let stats_map = build_session_stats_map(sessions);
+    let requested = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => expand_folder_query_path(raw, fallback_cwd, home),
+        None if !fallback_cwd.trim().is_empty() => PathBuf::from(fallback_cwd),
+        None => home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+
+    if preview_only {
+        let target = normalize_lexical_path(&requested);
+        let preview = build_dir_preview(&target, show_hidden, home, &stats_map);
+        let current_dir = target.display().to_string();
+        let display_path = format_display_path(&current_dir, home);
+        let parent_dir = target.parent().map(|p| p.display().to_string());
+        return BrowseFoldersResponse {
+            current_dir,
+            display_path,
+            parent_dir,
+            readable: preview.readable,
+            error: preview.error.clone(),
+            truncated: false,
+            parent_entries: Vec::new(),
+            entries: Vec::new(),
+            preview: Some(preview),
+        };
+    }
+
+    let canon = match fs::canonicalize(&requested) {
+        Ok(p) if p.is_dir() => p,
+        _ => {
+            let norm = normalize_lexical_path(&requested);
+            let current_dir = norm.display().to_string();
+            let display_path = format_display_path(&current_dir, home);
+            let parent_dir = norm.parent().map(|p| p.display().to_string());
+            let force_include = norm.file_name().and_then(|s| s.to_str());
+            let parent_entries = norm
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| list_browse_entries(p, show_hidden, force_include, home, &stats_map).0)
+                .unwrap_or_default();
+            return BrowseFoldersResponse {
+                current_dir,
+                display_path,
+                parent_dir,
+                readable: false,
+                error: Some("folder not found".to_string()),
+                truncated: false,
+                parent_entries,
+                entries: Vec::new(),
+                preview: None,
+            };
+        }
+    };
+
+    let current_dir = canon.display().to_string();
+    let display_path = format_display_path(&current_dir, home);
+    let parent_dir = canon.parent().map(|p| p.display().to_string());
+    let force_include = canon.file_name().and_then(|s| s.to_str());
+    let parent_entries = canon
+        .parent()
+        .map(|p| list_browse_entries(p, show_hidden, force_include, home, &stats_map).0)
+        .unwrap_or_default();
+    let (entries, readable, error, truncated) =
+        list_browse_entries(&canon, show_hidden, None, home, &stats_map);
+
+    let preview_target = match preview_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pp) => expand_folder_query_path(pp, &current_dir, home),
+        None => entries
+            .first()
+            .map(|e| PathBuf::from(&e.path))
+            .unwrap_or_else(|| canon.clone()),
+    };
+    let preview = Some(build_dir_preview(&preview_target, show_hidden, home, &stats_map));
+
+    BrowseFoldersResponse {
+        current_dir,
+        display_path,
+        parent_dir,
+        readable,
+        error,
+        truncated,
+        parent_entries,
+        entries,
+        preview,
+    }
 }
 
 pub fn resolve_launch_cwd(
@@ -792,6 +1032,198 @@ mod tests {
                 archive_idle_home_id: None,
             }
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browse_directory_handles_home_hidden_root_leaf_symlinks_errors_and_preview_only() {
+        let root = make_temp_dir("browse");
+        let home = root.join("home");
+        let projects = home.join("Projects");
+        let alpha = projects.join("alpha");
+        let beta = projects.join("beta");
+        let hidden_cfg = home.join(".config");
+        let hidden_sub = hidden_cfg.join("sub");
+        let alpha_child = alpha.join("crates");
+        fs::create_dir_all(&alpha_child).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+        fs::create_dir_all(&hidden_sub).unwrap();
+        fs::write(alpha.join("Cargo.toml"), "").unwrap();
+        fs::write(alpha.join("README.md"), "").unwrap();
+        fs::write(beta.join("notes.txt"), "").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/dangling", projects.join("dangling_link"))
+                .unwrap();
+            std::os::unix::fs::symlink(&projects, alpha.join("loop_to_parent")).unwrap();
+        }
+
+        let sessions = vec![make_session("s1", 1, "Work on alpha", &alpha.display().to_string(), 50, 2)];
+
+        // Normal browse of Projects: skips dotfiles by default, skips files and dangling symlinks,
+        // enriches markers + sessions, previews first entry (alpha).
+        let res = browse_directory(
+            Some(&projects.display().to_string()),
+            false,
+            None,
+            false,
+            "",
+            &sessions,
+            Some(&home),
+        );
+        assert!(res.readable);
+        assert_eq!(res.error, None);
+        assert_eq!(res.display_path, "~/Projects");
+        let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert_eq!(res.entries[0].session_count, 1);
+        assert_eq!(res.entries[0].recent_titles, vec!["Work on alpha"]);
+        assert_eq!(res.entries[0].markers, vec!["Cargo.toml"]);
+        assert!(!res.parent_entries.iter().any(|e| e.name == ".config"));
+        let prev = res.preview.expect("preview");
+        assert_eq!(prev.name, "alpha");
+        assert_eq!(prev.markers, vec!["Cargo.toml"]);
+        assert!(prev.child_dirs.contains(&"crates".to_string()));
+        #[cfg(unix)]
+        assert!(prev.child_dirs.contains(&"loop_to_parent".to_string()));
+
+        // Home dir (~) is included when browsing its parent.
+        let root_browse = browse_directory(
+            Some(&root.display().to_string()),
+            false,
+            None,
+            false,
+            "",
+            &sessions,
+            Some(&home),
+        );
+        assert!(root_browse.entries.iter().any(|e| e.name == "home" && e.display_path == "~"));
+
+        // Hidden dir parent force-include: standing in ~/.config shows .config in parent_entries even when show_hidden=false.
+        let cfg_browse = browse_directory(
+            Some(&hidden_cfg.display().to_string()),
+            false,
+            None,
+            false,
+            "",
+            &[],
+            Some(&home),
+        );
+        assert!(cfg_browse.parent_entries.iter().any(|e| e.name == ".config"));
+
+        // Root / has parent_dir == None.
+        let slash = browse_directory(Some("/"), false, None, false, "", &[], Some(&home));
+        assert_eq!(slash.parent_dir, None);
+        assert!(slash.readable);
+
+        // Leaf dir previews itself.
+        let leaf = browse_directory(
+            Some(&beta.display().to_string()),
+            false,
+            None,
+            false,
+            "",
+            &[],
+            Some(&home),
+        );
+        assert!(leaf.entries.is_empty());
+        assert_eq!(leaf.preview.as_ref().map(|p| p.name.as_str()), Some("beta"));
+
+        // Nonexistent dir returns readable=false and lexical parent_dir so h walks up.
+        let missing = root.join("does-not-exist");
+        let miss = browse_directory(
+            Some(&missing.display().to_string()),
+            false,
+            None,
+            false,
+            "",
+            &[],
+            Some(&home),
+        );
+        assert!(!miss.readable);
+        assert_eq!(miss.error.as_deref(), Some("folder not found"));
+        assert_eq!(
+            miss.parent_dir.as_deref(),
+            Some(root.display().to_string().as_str())
+        );
+
+        // preview_only=true leaves entries/parent_entries empty.
+        let po = browse_directory(
+            Some(&alpha.display().to_string()),
+            false,
+            None,
+            true,
+            "",
+            &sessions,
+            Some(&home),
+        );
+        assert!(po.entries.is_empty());
+        assert!(po.parent_entries.is_empty());
+        assert_eq!(po.preview.as_ref().map(|p| p.name.as_str()), Some("alpha"));
+
+        // Symlinked directory preview preserves lexical symlink path while loading target contents and stats.
+        #[cfg(unix)]
+        {
+            let alpha_link = projects.join("alpha_link");
+            std::os::unix::fs::symlink(&alpha, &alpha_link).unwrap();
+            let link_po = browse_directory(
+                Some(&alpha_link.display().to_string()),
+                false,
+                None,
+                true,
+                "",
+                &sessions,
+                Some(&home),
+            );
+            let lp = link_po.preview.expect("symlink preview");
+            assert_eq!(lp.path, alpha_link.display().to_string());
+            assert_eq!(lp.name, "alpha_link");
+            assert!(lp.child_dirs.contains(&"crates".to_string()));
+            assert_eq!(lp.session_count, 1);
+            assert_eq!(lp.recent_titles, vec!["Work on alpha"]);
+        }
+
+        // show_hidden=true shows .config inside home.
+        let home_hidden = browse_directory(
+            Some(&home.display().to_string()),
+            true,
+            None,
+            false,
+            "",
+            &[],
+            Some(&home),
+        );
+        assert!(home_hidden.entries.iter().any(|e| e.name == ".config"));
+
+        // EACCES test when non-root on unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = projects.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            let orig = fs::metadata(&locked).unwrap().permissions();
+            let mut perms = orig.clone();
+            perms.set_mode(0o000);
+            fs::set_permissions(&locked, perms).unwrap();
+            let is_readable = fs::read_dir(&locked).is_ok();
+            if !is_readable {
+                let locked_res = browse_directory(
+                    Some(&locked.display().to_string()),
+                    false,
+                    None,
+                    false,
+                    "",
+                    &[],
+                    Some(&home),
+                );
+                assert!(!locked_res.readable);
+                assert_eq!(locked_res.error.as_deref(), Some("permission denied"));
+                assert!(!locked_res.parent_entries.is_empty());
+            }
+            fs::set_permissions(&locked, orig).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

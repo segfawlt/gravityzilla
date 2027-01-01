@@ -102,6 +102,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             } else {
                 let mut cmds = crate::reduce::action::open_folder_picker(app, true, false, now_ms);
                 if let AppModal::FolderPicker(ref mut fp) = app.modal {
+                    fp.search_mode = true;
                     fp.query = raw.clone();
                     fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
                 }

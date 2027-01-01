@@ -6,10 +6,10 @@ use agy_protocol::session::{
     SessionId, SessionSummaryLite, WebChatImportEntry,
 };
 use agy_protocol::wire::{
-    ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
-    BtwActionResponse, CreateSessionRequest, FolderCandidateDto, HubEnvelope, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, QueueActionResponse,
-    SendPromptRequest, TurnRevertResponse, WorkspaceActionRequest,
+    ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BrowseFoldersResponse,
+    BtwActionRequest, BtwActionResponse, CreateSessionRequest, FolderCandidateDto, HubEnvelope,
+    OpenWebChatRequest, PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest,
+    QueueActionResponse, SendPromptRequest, TurnRevertResponse, WorkspaceActionRequest,
 };
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -96,6 +96,13 @@ pub enum HubCommand {
         query: Option<String>,
         cwd: Option<String>,
     },
+    BrowseFolders {
+        seq: u64,
+        path: Option<String>,
+        show_hidden: bool,
+        preview: Option<String>,
+        preview_only: bool,
+    },
     FetchWebChats,
     ReplyDialog {
         request_id: String,
@@ -140,6 +147,7 @@ pub struct App {
     pub should_quit: bool,
     pub(crate) next_client_msg_seq: u64,
     pub(crate) next_draft_submission_seq: u64,
+    pub(crate) next_folder_browse_seq: u64,
     pub(crate) last_triage_editor_focus: Option<(SessionId, TriageEditorField, usize)>,
 }
 
@@ -166,6 +174,7 @@ impl App {
             should_quit: false,
             next_client_msg_seq: 1,
             next_draft_submission_seq: 1,
+            next_folder_browse_seq: 1,
             last_triage_editor_focus: None,
         }
     }
@@ -349,8 +358,31 @@ impl App {
         crate::reduce::server::apply_envelope(self, env, now_ms)
     }
 
+    pub(crate) fn next_folder_browse_seq(&mut self) -> u64 {
+        let seq = self.next_folder_browse_seq;
+        self.next_folder_browse_seq = self.next_folder_browse_seq.saturating_add(1);
+        seq
+    }
+
     pub fn apply_folders_result(&mut self, candidates: Vec<FolderCandidateDto>) {
-        crate::reduce::server::apply_folders_result(self, candidates);
+        crate::reduce::server::apply_folders_result_for_query(self, None, candidates);
+    }
+
+    pub fn apply_folders_result_for_query(
+        &mut self,
+        query: Option<&str>,
+        candidates: Vec<FolderCandidateDto>,
+    ) {
+        crate::reduce::server::apply_folders_result_for_query(self, query, candidates);
+    }
+
+    pub fn apply_browse_folders_result(
+        &mut self,
+        seq: u64,
+        preview_only: bool,
+        res: Result<BrowseFoldersResponse, String>,
+    ) -> Vec<HubCommand> {
+        crate::reduce::server::apply_browse_folders_result(self, seq, preview_only, res)
     }
 
     pub fn is_model_pinned(&self, m: &ModelEntry) -> bool {

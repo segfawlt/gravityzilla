@@ -12,8 +12,8 @@ use agy_protocol::wire::{
 
 use crate::app::{App, HubCommand};
 use crate::state::modal::{
-    AppModal, FolderPickerState, ModelPickerState, TriageEditorField, TriageEditorState,
-    UsageModalState,
+    AppModal, FolderPickerState, FolderPickerTab, ModelPickerState, TriageEditorField,
+    TriageEditorState, UsageModalState,
 };
 use crate::state::view::{
     DraftSession, FocusPane, FrameOutput, PickerRow, RightDockMode, ViewedChat,
@@ -528,6 +528,39 @@ pub(crate) fn open_folder_picker(
     )
 }
 
+pub(crate) fn initial_folder_browse_target(
+    cur_cwd: &str,
+    home: Option<&Path>,
+    is_remote: bool,
+) -> (String, Option<String>) {
+    let trimmed = cur_cwd.trim();
+    if trimmed.is_empty() {
+        let fallback = home
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".to_string());
+        return (fallback, None);
+    }
+    let (repo_root, _) = crate::queries::sessions::split_dot_worktree(Path::new(trimmed));
+    let target = agy_protocol::wire::normalize_lexical_path(&repo_root);
+    if crate::queries::sessions::is_home_dir_for_mode(&target, home, is_remote)
+        || target == Path::new("/")
+    {
+        return (target.display().to_string(), None);
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let select_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (parent.display().to_string(), select_name);
+    }
+    (target.display().to_string(), None)
+}
+
 pub(crate) fn open_folder_picker_with_draft_mode(
     app: &mut App,
     started_in_folder_mode: bool,
@@ -538,26 +571,47 @@ pub(crate) fn open_folder_picker_with_draft_mode(
     app.view.cancel_divider_drag();
     app.view.visual_select.clear();
     let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+    let home = app.view.home_dir.as_deref();
     let candidates = crate::queries::sessions::fallback_folder_candidates(
         &cur_cwd,
         &app.replica.sessions,
-        app.view.home_dir.as_deref(),
+        home,
     );
+    let (start_dir, pending_select_name) =
+        initial_folder_browse_target(&cur_cwd, home, app.view.is_remote);
+    let browse_display_path = agy_protocol::wire::format_display_path(&start_dir, home);
+    let seq = app.next_folder_browse_seq();
     collapse_elicitation_modal(app);
-    app.modal = AppModal::FolderPicker(FolderPickerState {
+    app.modal = AppModal::FolderPicker(Box::new(FolderPickerState {
+        tab: FolderPickerTab::Browse,
+        search_mode: false,
         filtered: candidates.clone(),
         candidates,
         query: String::new(),
         selected_idx: 0,
+        browse_dir: start_dir.clone(),
+        browse_display_path,
+        browse_loading: true,
+        browse_seq: seq,
+        pending_select_name,
         started_in_folder_mode,
         return_to_web_chat,
         preserve_draft,
-        last_click: None,
-    });
-    vec![HubCommand::FetchFolders {
-        query: None,
-        cwd: Some(cur_cwd),
-    }]
+        ..FolderPickerState::default()
+    }));
+    vec![
+        HubCommand::BrowseFolders {
+            seq,
+            path: Some(start_dir),
+            show_hidden: false,
+            preview: None,
+            preview_only: false,
+        },
+        HubCommand::FetchFolders {
+            query: None,
+            cwd: Some(cur_cwd),
+        },
+    ]
 }
 
 pub(crate) fn find_draft_model<'a>(
@@ -850,6 +904,22 @@ pub(crate) fn open_draft_session_in_cwd(
     auto_worktree_slug: Option<String>,
     preserve_composer_if_draft: bool,
 ) -> Vec<HubCommand> {
+    open_draft_session_in_cwd_approved(
+        app,
+        cwd,
+        auto_worktree_slug,
+        preserve_composer_if_draft,
+        false,
+    )
+}
+
+pub(crate) fn open_draft_session_in_cwd_approved(
+    app: &mut App,
+    cwd: String,
+    auto_worktree_slug: Option<String>,
+    preserve_composer_if_draft: bool,
+    approve_home_guard: bool,
+) -> Vec<HubCommand> {
     if app.view.board_only {
         app.view.status_banner = Some("Cannot open a draft chat in board-only mode.".to_string());
         return Vec::new();
@@ -861,7 +931,9 @@ pub(crate) fn open_draft_session_in_cwd(
     app.view.status_banner = None;
     if preserve_composer_if_draft && let ViewedChat::Draft(ref mut existing) = app.view.viewed_chat {
         if existing.cwd != cwd {
-            existing.home_guard_approved = false;
+            existing.home_guard_approved = approve_home_guard;
+        } else if approve_home_guard {
+            existing.home_guard_approved = true;
         }
         existing.cwd = cwd;
         existing.auto_worktree_slug = auto_worktree_slug;
@@ -871,7 +943,8 @@ pub(crate) fn open_draft_session_in_cwd(
         return Vec::new();
     }
 
-    let draft = build_draft_session(app, cwd, auto_worktree_slug);
+    let mut draft = build_draft_session(app, cwd, auto_worktree_slug);
+    draft.home_guard_approved = approve_home_guard;
     let carried = if preserve_composer_if_draft {
         take_unsent_home_draft_if_any(app)
     } else {
@@ -1119,13 +1192,22 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
     match &mut app.modal {
         AppModal::NewChat { selected_idx } => {
             let step = delta.signum();
-            *selected_idx = (*selected_idx as isize + step).clamp(0, 1) as usize;
+            *selected_idx = (*selected_idx as isize + step).clamp(0, 2) as usize;
         }
         AppModal::FolderPicker(fp) => {
-            let len = fp.filtered.len();
-            if len > 0 {
-                fp.selected_idx =
-                    (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            if fp.tab == FolderPickerTab::Browse {
+                let len = crate::input::modals::visible_browse_entries(fp).len();
+                if len > 0 {
+                    fp.browse_selected_idx = (fp.browse_selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize)
+                        as usize;
+                }
+            } else {
+                let len = fp.filtered.len();
+                if len > 0 {
+                    fp.selected_idx =
+                        (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                }
             }
         }
         AppModal::SessionSwitcher { .. } => {

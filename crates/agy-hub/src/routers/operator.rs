@@ -8,8 +8,8 @@ use agy_core::server_config::{
 };
 use agy_protocol::config_dto::PublicRuntimeConfig;
 use agy_protocol::wire::{
-    AgyCommandRequest, AgyCommandResponse, FolderCandidateDto, HubPayload, OpenWebChatRequest,
-    ResolveLaunchCwdRequest, WorkspaceActionRequest, WorkspaceActionResponse,
+    AgyCommandRequest, AgyCommandResponse, BrowseFoldersResponse, FolderCandidateDto, HubPayload,
+    OpenWebChatRequest, ResolveLaunchCwdRequest, WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppContext;
 use crate::domain::folders::{
-    discover_project_folders, filter_and_augment_folders, resolve_launch_cwd,
+    browse_directory, discover_project_folders, filter_and_augment_folders, resolve_launch_cwd,
 };
 use crate::providers::gemini_web::{list_web_chats_with_refresh, validate_server_url};
 use crate::routers::{coordinator_err_response, decode_percent, err_json};
@@ -119,6 +119,57 @@ pub(crate) async fn get_folders(
         _ => candidates,
     };
     Json(filtered)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BrowseFoldersQuery {
+    path: Option<String>,
+    hidden: Option<bool>,
+    preview: Option<String>,
+    preview_only: Option<bool>,
+}
+
+pub(crate) async fn browse_folders(
+    State(ctx): State<AppContext>,
+    Query(query): Query<BrowseFoldersQuery>,
+) -> Json<BrowseFoldersResponse> {
+    let (sessions, fallback_cwd) = {
+        let meta = ctx.meta_store.read();
+        let sessions = meta.all_summaries_lite();
+        let fallback_cwd = sessions
+            .iter()
+            .find(|s| !s.lifecycle.is_archived())
+            .map(|s| s.cwd.clone())
+            .unwrap_or_default();
+        (sessions, fallback_cwd)
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let show_hidden = query.hidden.unwrap_or(false);
+    let preview_only = query.preview_only.unwrap_or(false);
+    let resp = tokio::task::spawn_blocking(move || {
+        browse_directory(
+            query.path.as_deref(),
+            show_hidden,
+            query.preview.as_deref(),
+            preview_only,
+            &fallback_cwd,
+            &sessions,
+            home.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| BrowseFoldersResponse {
+        current_dir: String::new(),
+        display_path: String::new(),
+        parent_dir: None,
+        readable: false,
+        error: Some(format!("browse task failed: {e}")),
+        truncated: false,
+        parent_entries: Vec::new(),
+        entries: Vec::new(),
+        preview: None,
+    });
+    Json(resp)
 }
 
 pub(crate) async fn resolve_launch_cwd_handler(

@@ -5,8 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_protocol::session::{SessionId, WebChatImportEntry};
 use agy_protocol::wire::{
-    AgyCommandRequest, BtwActionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope,
-    HubPayload, LaunchCwdAction, PatchSessionModelRequest, RenameSessionRequest,
+    AgyCommandRequest, BrowseFoldersResponse, BtwActionRequest, DialogReplyRequest,
+    FocusSessionRequest, HubEnvelope, HubPayload, LaunchCwdAction, PatchSessionModelRequest,
+    RenameSessionRequest,
 };
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
@@ -74,6 +75,7 @@ async fn fetch_and_apply_detail(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_hub_command(
     client: &HubClient,
     cmd: HubCommand,
@@ -82,6 +84,7 @@ async fn execute_hub_command(
     clip_tx: &mpsc::UnboundedSender<(bool, bool, Result<ClipboardPaste, String>)>,
     open_tx: &mpsc::UnboundedSender<Result<OpenLinkOutcome, String>>,
     web_chats_tx: &mpsc::UnboundedSender<Result<Vec<WebChatImportEntry>, String>>,
+    browse_tx: &mpsc::UnboundedSender<(u64, bool, Result<BrowseFoldersResponse, String>)>,
 ) -> bool {
     match cmd {
         HubCommand::Quit => return true,
@@ -374,9 +377,30 @@ async fn execute_hub_command(
         },
         HubCommand::FetchFolders { query, cwd } => {
             match client.get_folders(query.as_deref(), cwd.as_deref()).await {
-                Ok(candidates) => app.apply_folders_result(candidates),
+                Ok(candidates) => app.apply_folders_result_for_query(query.as_deref(), candidates),
                 Err(err) => set_error(app, err),
             }
+        }
+        HubCommand::BrowseFolders {
+            seq,
+            path,
+            show_hidden,
+            preview,
+            preview_only,
+        } => {
+            let br_client = client.clone();
+            let tx = browse_tx.clone();
+            tokio::spawn(async move {
+                let res = br_client
+                    .browse_folders(
+                        path.as_deref(),
+                        show_hidden,
+                        preview.as_deref(),
+                        preview_only,
+                    )
+                    .await;
+                let _ = tx.send((seq, preview_only, res));
+            });
         }
         HubCommand::FetchWebChats => {
             if !app.view.is_remote && !app.view.web_chats_loading {
@@ -817,6 +841,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Result<OpenLinkOutcome, String>>();
     let (web_chats_tx, mut web_chats_rx) =
         mpsc::unbounded_channel::<Result<Vec<WebChatImportEntry>, String>>();
+    let (browse_tx, mut browse_rx) =
+        mpsc::unbounded_channel::<(u64, bool, Result<BrowseFoldersResponse, String>)>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let (mut theme, follow_disk_theme) = ThemeStyles::load_initial_live(guard.caps.terminal_palette);
@@ -880,6 +906,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(res) = web_chats_rx.recv() => {
                 app.apply_web_chats_result(res);
             }
+            Some((seq, preview_only, res)) = browse_rx.recv() => {
+                let follow_cmds = app.apply_browse_folders_result(seq, preview_only, res);
+                for cmd in follow_cmds {
+                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx, &browse_tx).await {
+                        return Ok(());
+                    }
+                }
+            }
             Some(ev) = term_rx.recv() => {
                 match ev {
                     Event::Key(key)
@@ -890,7 +924,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let cmds = app.handle_key(key, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx, &browse_tx).await {
                                 return Ok(());
                             }
                         }
@@ -901,7 +935,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Event::Mouse(mouse) => {
                         let cmds = app.handle_mouse_at(mouse, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx, &browse_tx).await {
                                 return Ok(());
                             }
                         }
@@ -968,7 +1002,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.replica.cancel_hydration_if(id);
                         continue;
                     }
-                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
+                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx, &browse_tx).await {
                         return Ok(());
                     }
                 }

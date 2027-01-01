@@ -250,7 +250,7 @@ pub(super) fn render_new_chat_modal(
     } else {
         disp_cwd
     };
-    let footer = "1/n here · 2/o folder · Enter confirm · Esc close";
+    let footer = "1/n here · 2/o folder · 3/~ home · Esc close";
     let folder_line_w = "Folder  ".width() + folder_disp.width();
     let desired_w = folder_line_w.max(footer.width()).max(38);
     let max_avail_w = if area.width > 4 {
@@ -262,7 +262,7 @@ pub(super) fn render_new_chat_modal(
         .saturating_add(4)
         .clamp(48, 66)
         .min(max_avail_w.max(1));
-    let modal_h = 8u16.min(area.height);
+    let modal_h = 9u16.min(area.height);
     let modal = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -273,15 +273,16 @@ pub(super) fn render_new_chat_modal(
     hit_map.new_chat_hitboxes.clear();
 
     let inner = render_rounded_modal_frame(frame, modal, "New Chat", th, true);
-    if inner.height < 2 || inner.width < 8 {
+    if inner.height < 3 || inner.width < 8 {
         return;
     }
 
     let row_w = inner.width as usize;
-    let sel = selected_idx.min(1);
+    let sel = selected_idx.min(2);
     let choices = [
         ("[1] New chat here", "Enter · n"),
         ("[2] Choose folder…", "Alt+O · o"),
+        ("[3] New chat in ~", "~ · 3"),
     ];
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut hits = Vec::new();
@@ -339,7 +340,7 @@ pub(super) fn render_new_chat_modal(
         ),
     ]);
 
-    if inner.height >= 6 {
+    if inner.height >= 7 {
         lines.push(folder_line);
         lines.push(Line::from(""));
         for (idx, (label, hint)) in choices.iter().enumerate() {
@@ -351,7 +352,7 @@ pub(super) fn render_new_chat_modal(
             th.modal_muted_style(),
         )));
     } else {
-        if inner.height >= 3 {
+        if inner.height >= 4 {
             lines.push(folder_line);
         }
         for (idx, (label, hint)) in choices.iter().enumerate() {
