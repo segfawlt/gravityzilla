@@ -1400,6 +1400,126 @@ pub(crate) fn handle_saved_sessions_key(app: &mut App, key: KeyEvent) -> Vec<Hub
     }
 }
 
+pub(crate) fn handle_trash_sessions_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let AppModal::TrashSessions {
+        entries,
+        cursor_idx,
+        confirm_empty,
+    } = &mut app.modal
+    else {
+        return Vec::new();
+    };
+    if *confirm_empty {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
+                app.modal = AppModal::None;
+                vec![HubCommand::AgyCommand(AgyCommandRequest::EmptyTrash)]
+            }
+            KeyCode::Enter if !ctrl && !alt => {
+                app.modal = AppModal::None;
+                vec![HubCommand::AgyCommand(AgyCommandRequest::EmptyTrash)]
+            }
+            KeyCode::Esc => {
+                *confirm_empty = false;
+                Vec::new()
+            }
+            KeyCode::Char('n' | 'N' | 'q') if !ctrl && !alt => {
+                *confirm_empty = false;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+    }
+    let len = entries.len();
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = AppModal::None;
+            Vec::new()
+        }
+        KeyCode::Char('q') if !ctrl && !alt => {
+            app.modal = AppModal::None;
+            Vec::new()
+        }
+        KeyCode::Char('j') if !ctrl && !alt => {
+            if len > 0 {
+                *cursor_idx = (*cursor_idx + 1).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Down => {
+            if len > 0 {
+                *cursor_idx = (*cursor_idx + 1).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('k') if !ctrl && !alt => {
+            *cursor_idx = cursor_idx.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Up => {
+            *cursor_idx = cursor_idx.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Char('g') if !ctrl && !alt => {
+            *cursor_idx = 0;
+            Vec::new()
+        }
+        KeyCode::Home => {
+            *cursor_idx = 0;
+            Vec::new()
+        }
+        KeyCode::Char('G') if !ctrl && !alt => {
+            *cursor_idx = len.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::End => {
+            *cursor_idx = len.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Enter if !ctrl && !alt => {
+            if len == 0 {
+                return Vec::new();
+            }
+            let idx = (*cursor_idx).min(len - 1);
+            let session_id = entries[idx].session_id.0.clone();
+            app.modal = AppModal::None;
+            vec![HubCommand::AgyCommand(AgyCommandRequest::RestoreTrash {
+                session_id,
+            })]
+        }
+        KeyCode::Char('r') if !ctrl && !alt => {
+            if len == 0 {
+                return Vec::new();
+            }
+            let idx = (*cursor_idx).min(len - 1);
+            let session_id = entries[idx].session_id.0.clone();
+            app.modal = AppModal::None;
+            vec![HubCommand::AgyCommand(AgyCommandRequest::RestoreTrash {
+                session_id,
+            })]
+        }
+        KeyCode::Char('d') if !ctrl && !alt => {
+            if len == 0 {
+                return Vec::new();
+            }
+            let idx = (*cursor_idx).min(len - 1);
+            let session_id = entries[idx].session_id.0.clone();
+            vec![HubCommand::AgyCommand(AgyCommandRequest::DeleteTrash {
+                session_id,
+            })]
+        }
+        KeyCode::Char('E') if !ctrl && !alt => {
+            if len > 0 {
+                *confirm_empty = true;
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn handle_home_dir_guard_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let AppModal::HomeDirGuard { selected_idx } = &mut app.modal else {
@@ -1967,11 +2087,17 @@ pub(crate) fn close_selected_switcher_sessions(app: &mut App) -> Vec<HubCommand>
     let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
     let targets = selected_switcher_targets(app, &items);
     app.view.visual_select.clear();
-    let summaries: Vec<SessionSummaryLite> = targets
+    let (open, closed): (Vec<SessionSummaryLite>, Vec<SessionSummaryLite>) = targets
         .into_iter()
         .filter_map(|(sid, _, _)| app.replica.sessions.get(&sid).cloned())
-        .collect();
-    crate::reduce::action::explicit_close_targets(app, summaries)
+        .partition(|s| s.lifecycle.is_active());
+    if open.is_empty() && !closed.is_empty() {
+        if let AppModal::SessionSwitcher { ref mut notice, .. } = app.modal {
+            *notice = Some("Already closed — press d to move to trash.".to_string());
+        }
+        return Vec::new();
+    }
+    crate::reduce::action::explicit_close_targets(app, open)
 }
 
 pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
@@ -2143,6 +2269,11 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
     app.view.frozen_slots.freeze(now_ms);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if !matches!(key.code, KeyCode::Char('x' | 'X'))
+        && let AppModal::SessionSwitcher { ref mut notice, .. } = app.modal
+    {
+        *notice = None;
+    }
     let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
     let item_len = items.len();
     let all_sessions = app.replica.all_sessions_sorted();
@@ -2414,8 +2545,6 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                     app.view
                         .switcher
                         .set_query(String::new(), &all_sessions, now_ms);
-                } else if app.view.switcher.show_archived {
-                    app.view.switcher.toggle_show_archived(&all_sessions);
                 } else {
                     app.modal = AppModal::None;
                 }
@@ -2436,29 +2565,13 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 }
                 Vec::new()
             }
-            KeyCode::Char('A') => {
-                app.view.visual_select.clear();
-                app.view.switcher.toggle_show_archived(&all_sessions);
-                Vec::new()
-            }
             KeyCode::Char('v') => {
                 if let Some((sid, _, _)) = selected_switcher_session(app, &items) {
                     app.view.visual_select.toggle(sid.0);
                 }
                 Vec::new()
             }
-            KeyCode::Char('u') => {
-                if let Some((sid, _, _)) = selected_switcher_session(app, &items)
-                    && app
-                        .replica
-                        .sessions
-                        .get(&sid)
-                        .is_some_and(|s| s.lifecycle.is_archived())
-                {
-                    return vec![HubCommand::UnarchiveSession(sid)];
-                }
-                activate_selected_switcher_item(app, &items, now_ms)
-            }
+            KeyCode::Char('u') => crate::reduce::action::trigger_newest_undo(app),
             KeyCode::Char('j') | KeyCode::Down => {
                 app.view.switcher.touch_interaction(now_ms);
                 if item_len > 0 {
@@ -2582,13 +2695,6 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 Vec::new()
             }
             KeyCode::Char('x' | 'X') => close_selected_switcher_sessions(app),
-            KeyCode::Char('a') => {
-                if app.view.switcher.show_archived {
-                    activate_selected_switcher_item(app, &items, now_ms)
-                } else {
-                    close_selected_switcher_sessions(app)
-                }
-            }
             KeyCode::Char('d' | 'D') => {
                 let targets = selected_switcher_targets(app, &items);
                 app.view.visual_select.clear();
@@ -2664,6 +2770,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
             };
             app.view.visual_select.clear();
             app.modal = AppModal::None;
+            app.view.pending_unarchive_id = is_archived.then(|| sid.clone());
             let mut cmds = Vec::new();
             if is_archived {
                 cmds.push(HubCommand::UnarchiveSession(sid.clone()));
@@ -2729,17 +2836,18 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                     Vec::new()
                 }
                 "lock" => crate::reduce::action::toggle_active_lock(app),
-                "archive" => {
+                "close" => {
                     if app.view.is_draft() {
                         crate::reduce::action::close_active_draft(app, now_ms)
+                    } else if let Some(active) =
+                        crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
+                    {
+                        crate::reduce::action::explicit_close_targets(app, vec![active])
                     } else {
-                        app.view
-                            .viewed_session_id()
-                            .cloned()
-                            .map(|sid| vec![HubCommand::ArchiveSession(sid)])
-                            .unwrap_or_default()
+                        Vec::new()
                     }
                 }
+                "trash" => vec![HubCommand::AgyCommand(AgyCommandRequest::ListTrash)],
                 "quit" => {
                     app.should_quit = true;
                     vec![HubCommand::Quit]

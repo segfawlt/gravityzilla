@@ -170,7 +170,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 }
             }
         }
-        SlashCommand::ArchiveActive => {
+        SlashCommand::CloseActive => {
             if app.view.is_draft() {
                 return crate::reduce::action::close_active_draft(app, now_ms);
             }
@@ -181,6 +181,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             };
             crate::reduce::action::explicit_close_targets(app, vec![active])
         }
+        SlashCommand::Trash => vec![HubCommand::AgyCommand(AgyCommandRequest::ListTrash)],
         SlashCommand::DeleteActive => {
             if app.view.is_draft() {
                 return crate::reduce::action::close_active_draft(app, now_ms);

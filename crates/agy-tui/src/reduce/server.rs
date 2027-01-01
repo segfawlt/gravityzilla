@@ -582,6 +582,15 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         ReplicaEffect::None | ReplicaEffect::ToastUpdated | ReplicaEffect::DialogChanged => {}
     }
 
+    if let Some(pid) = app.view.pending_unarchive_id.as_ref()
+        && app
+            .replica
+            .sessions
+            .get(pid)
+            .is_some_and(|s| s.lifecycle.is_active())
+    {
+        app.view.pending_unarchive_id = None;
+    }
     if matches!(app.view.viewed_chat, crate::state::view::ViewedChat::None)
         && !app.view.board_only
         && let Some(first) = app.replica.active_sessions_sorted().first()
@@ -591,6 +600,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     } else if let Some(ref vid) = app.view.viewed_session_id().cloned() {
         if let Some(s) = app.replica.sessions.get(vid)
             && s.lifecycle.is_archived()
+            && app.view.pending_unarchive_id.as_ref() != Some(vid)
         {
             let archived_title = s.title.clone();
             let archived_cwd = s.cwd.clone();
@@ -620,7 +630,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 }
             }
             app.view.status_banner = Some(format!(
-                "Viewed session \"{archived_title}\" was archived."
+                "Viewed session \"{archived_title}\" was closed."
             ));
         } else if !app.view.board_only
             && app

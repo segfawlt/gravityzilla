@@ -533,7 +533,8 @@ pub fn build_switcher_items(
                 ("inbox", "Open persistent Toast Inbox"),
                 ("keys", "Open keymap help overlay"),
                 ("lock", "Toggle session model lock"),
-                ("archive", "Soft-archive active session (8s Undo)"),
+                ("close", "Close active session (8s Undo)"),
+                ("trash", "Browse deleted sessions in trash (7d)"),
                 ("quit", "Quit agy-tui client"),
             ];
             actions
@@ -579,8 +580,7 @@ pub fn switcher_section_label(
     view: &ClientViewState,
     s: &SessionSummaryLite,
 ) -> String {
-    let is_active = view.viewed_session_id() == Some(&s.id);
-    if is_active || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput) {
+    if s.lifecycle.is_active() {
         return "Opened".to_string();
     }
     let active_cwd = normalize_clean_path_for_mode(Path::new(active_cwd(replica, view)), view.is_remote);

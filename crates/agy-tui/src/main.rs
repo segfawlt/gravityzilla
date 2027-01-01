@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_protocol::session::{SessionId, WebChatImportEntry};
 use agy_protocol::wire::{
-    BtwActionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope, HubPayload,
-    LaunchCwdAction, PatchSessionModelRequest, RenameSessionRequest,
+    AgyCommandRequest, BtwActionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope,
+    HubPayload, LaunchCwdAction, PatchSessionModelRequest, RenameSessionRequest,
 };
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
@@ -238,10 +238,18 @@ async fn execute_hub_command(
         }
         HubCommand::UnarchiveSession(id) => match client.unarchive_session(id.as_str()).await {
             Ok(summary) => {
+                if app.view.pending_unarchive_id.as_ref() == Some(&id) {
+                    app.view.pending_unarchive_id = None;
+                }
                 app.replica.update_summary(summary);
                 app.sync_frozen_slots(now_ms());
             }
-            Err(err) => set_error(app, err),
+            Err(err) => {
+                if app.view.pending_unarchive_id.as_ref() == Some(&id) {
+                    app.view.pending_unarchive_id = None;
+                }
+                set_error(app, err);
+            }
         },
         HubCommand::DeleteSessionCas {
             session_id,
@@ -470,26 +478,59 @@ async fn execute_hub_command(
                 set_error(app, err);
             }
         }
-        HubCommand::AgyCommand(req) => match client.agy_command(&req).await {
-            Ok(resp) => {
-                app.view.status_banner = Some(resp.message);
-                if !resp.saved_sessions.is_empty() {
-                    app.collapse_elicitation_modal();
-                    app.view.cancel_divider_drag();
-                    app.modal = AppModal::SavedAcpSessions {
-                        entries: resp.saved_sessions,
-                        cursor_idx: 0,
-                    };
+        HubCommand::AgyCommand(req) => {
+            let is_delete_trash = matches!(req, AgyCommandRequest::DeleteTrash { .. });
+            let is_trash_list = matches!(
+                req,
+                AgyCommandRequest::ListTrash | AgyCommandRequest::DeleteTrash { .. }
+            );
+            match client.agy_command(&req).await {
+                Ok(resp) => {
+                    app.view.status_banner = Some(resp.message);
+                    if is_trash_list {
+                        let should_update = if is_delete_trash {
+                            matches!(app.modal, AppModal::TrashSessions { .. })
+                        } else {
+                            matches!(
+                                app.modal,
+                                AppModal::None
+                                    | AppModal::TrashSessions { .. }
+                                    | AppModal::SessionSwitcher { .. }
+                            )
+                        };
+                        if should_update {
+                            let prev_cursor = match app.modal {
+                                AppModal::TrashSessions { cursor_idx, .. } => cursor_idx,
+                                _ => 0,
+                            };
+                            let cursor_idx =
+                                prev_cursor.min(resp.trashed_sessions.len().saturating_sub(1));
+                            app.collapse_elicitation_modal();
+                            app.view.cancel_divider_drag();
+                            app.modal = AppModal::TrashSessions {
+                                entries: resp.trashed_sessions,
+                                cursor_idx,
+                                confirm_empty: false,
+                            };
+                        }
+                    } else if !resp.saved_sessions.is_empty() {
+                        app.collapse_elicitation_modal();
+                        app.view.cancel_divider_drag();
+                        app.modal = AppModal::SavedAcpSessions {
+                            entries: resp.saved_sessions,
+                            cursor_idx: 0,
+                        };
+                    }
+                    if let Some(s) = resp.loaded_session {
+                        let sid = s.id.clone();
+                        app.replica.update_summary(s);
+                        let _ = app.select_viewed_session(&sid, now_ms());
+                        fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
+                    }
                 }
-                if let Some(s) = resp.loaded_session {
-                    let sid = s.id.clone();
-                    app.replica.update_summary(s);
-                    let _ = app.select_viewed_session(&sid, now_ms());
-                    fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
-                }
+                Err(err) => set_error(app, err),
             }
-            Err(err) => set_error(app, err),
-        },
+        }
         HubCommand::CopyOsc52(text) => {
             let mut stdout = io::stdout();
             if let Err(err) = write_osc52_to(&mut stdout, &text) {

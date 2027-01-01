@@ -1,4 +1,4 @@
-use agy_protocol::wire::SavedAcpSessionEntry;
+use agy_protocol::wire::{SavedAcpSessionEntry, TrashedSessionEntry};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
@@ -120,7 +120,7 @@ pub(super) fn render_keymap_help_modal(
         Line::from("  L / D / a     Mark Later / Done / Active"),
         Line::from("  p / P         Toggle parked / toggle Parked drawer"),
         Line::from("  v / z / Tab   Visual range / fold repo / toggle L-Tree"),
-        Line::from("  x / X / u / d Close / close Done / undo close / Delete"),
+        Line::from("  x / X / u / d Close / close Done / undo / Move to Trash (/trash)"),
         Line::from("  / / ?         Filter sessions / Keymap help"),
         Line::from(Span::styled("Esc close", th.modal_muted_style())),
     ];
@@ -490,26 +490,35 @@ pub(super) fn render_confirm_delete_modal(
     targets: &[(agy_protocol::session::SessionId, String, u64)],
     th: &ThemeStyles,
 ) {
-    let modal = centered_rect(area, 48, 28, 36, 7);
-    let inner = render_rounded_modal_frame(frame, modal, "Confirm Delete", th, true);
+    let modal = centered_rect(area, 64, 30, 44, 7);
+    let inner = render_rounded_modal_frame(frame, modal, "Move to Trash", th, true);
     let prompt = if targets.len() > 1 {
-        format!("Delete {} selected sessions?", targets.len())
+        format!(
+            "Move {} selected sessions to trash? (kept 7 days)",
+            targets.len()
+        )
     } else {
         let title = targets
             .first()
             .map(|(_, t, _)| t.as_str())
             .unwrap_or("session");
-        format!("Delete \"{}\"?", strip_ansi_and_controls(title))
+        format!(
+            "Move \"{}\" to trash? (kept 7 days)",
+            strip_ansi_and_controls(title)
+        )
     };
-    let lines = vec![
-        Line::from(""),
-        Line::from(prompt),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[y] Delete   [n/Esc] Cancel",
-            th.modal_muted_style(),
-        )),
-    ];
+    let mut lines = vec![Line::from("")];
+    for wl in wrap_words_by_width(&prompt, inner.width as usize) {
+        lines.push(Line::from(wl));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        trunc_to_width(
+            "[y/Enter] Trash · [n/Esc] Cancel",
+            inner.width as usize,
+        ),
+        th.modal_muted_style(),
+    )));
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
 }
 
@@ -619,6 +628,93 @@ pub(super) fn render_saved_acp_sessions_modal(
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "Enter load · Esc close",
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[1],
+    );
+}
+
+fn format_trash_remaining(expires_at_ms: u64, now_ms: u64) -> String {
+    let rem_ms = expires_at_ms.saturating_sub(now_ms);
+    let rem_hours = rem_ms / (60 * 60 * 1000);
+    if rem_hours >= 24 {
+        format!("{}d", rem_hours / 24)
+    } else if rem_hours >= 1 {
+        format!("{rem_hours}h")
+    } else {
+        "<1h".to_string()
+    }
+}
+
+pub(super) fn render_trash_sessions_modal(
+    frame: &mut Frame,
+    area: Rect,
+    entries: &[TrashedSessionEntry],
+    cursor_idx: usize,
+    confirm_empty: bool,
+    now_ms: u64,
+    th: &ThemeStyles,
+) {
+    let p = &th.palette;
+    let modal = centered_rect(area, 72, 58, 48, 10);
+    let inner = render_rounded_modal_frame(frame, modal, "Trash · Deleted Sessions (7d)", th, true);
+    if inner.height < 2 {
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let row_w = chunks[0].width as usize;
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Trash is empty (deleted sessions stay here for 7 days)",
+            th.modal_muted_style(),
+        )));
+    } else {
+        let sel = cursor_idx.min(entries.len().saturating_sub(1));
+        let (start, slice) = slice_visible_window(entries, sel, chunks[0].height as usize);
+        for (off, entry) in slice.iter().enumerate() {
+            let i = start + off;
+            let st = if i == sel {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
+            let title_clean = strip_ansi_and_controls(&entry.title);
+            let title_disp = if title_clean.trim().is_empty() {
+                entry.session_id.as_str()
+            } else {
+                title_clean.as_str()
+            };
+            let group = strip_ansi_and_controls(&entry.repo_group);
+            let rem = format_trash_remaining(entry.expires_at_ms, now_ms);
+            let raw = Line::from(trunc_to_width(
+                &format!(
+                    "{} {} ({group} · {rem} left)",
+                    if i == sel { "▸" } else { " " },
+                    title_disp,
+                ),
+                row_w,
+            ));
+            let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+            lines.push(padded);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
+    let footer = if confirm_empty {
+        format!(
+            "Empty {} trashed session(s) permanently? [y/Enter] confirm · [n/Esc] cancel",
+            entries.len()
+        )
+    } else {
+        "Enter/r restore · d delete · E empty · Esc close".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            trunc_to_width(&footer, row_w),
             th.modal_muted_style(),
         )))
         .style(th.modal_style()),

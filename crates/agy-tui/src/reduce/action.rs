@@ -1157,6 +1157,17 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                     (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
             }
         }
+        AppModal::TrashSessions {
+            entries,
+            cursor_idx,
+            confirm_empty: false,
+        } => {
+            let len = entries.len();
+            if len > 0 {
+                *cursor_idx =
+                    (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
         AppModal::Elicitation {
             request_id,
             values,
@@ -1633,21 +1644,22 @@ pub(crate) fn reply_newest_dialog(app: &App, option_index: usize) -> Vec<HubComm
 }
 
 pub(crate) fn trigger_newest_undo(app: &App) -> Vec<HubCommand> {
-    for toast in app.replica.active_toasts.iter().rev() {
-        if toast.resolved {
-            continue;
-        }
-        for act in &toast.actions {
-            if act.undo_token.is_some() {
-                return vec![HubCommand::ReplyToastAction {
-                    toast_id: toast.id.clone(),
-                    req: ActionReplyRequest {
-                        action_id: act.id.clone(),
-                        undo_token: act.undo_token.clone(),
-                    },
-                }];
-            }
-        }
+    let newest = app
+        .replica
+        .active_toasts
+        .iter()
+        .filter(|t| !t.resolved && t.actions.iter().any(|a| a.undo_token.is_some()))
+        .max_by_key(|t| (t.updated_at_ms, t.id.as_str()));
+    if let Some(toast) = newest
+        && let Some(act) = toast.actions.iter().find(|a| a.undo_token.is_some())
+    {
+        return vec![HubCommand::ReplyToastAction {
+            toast_id: toast.id.clone(),
+            req: ActionReplyRequest {
+                action_id: act.id.clone(),
+                undo_token: act.undo_token.clone(),
+            },
+        }];
     }
     Vec::new()
 }

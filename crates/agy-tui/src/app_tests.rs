@@ -904,7 +904,7 @@ fn viewed_archive_and_removal_without_fallback_cancels_hydration_and_resets_scro
         app.view
             .status_banner
             .as_deref()
-            .is_some_and(|b| b.contains("archived"))
+            .is_some_and(|b| b.contains("closed"))
     );
 
     let mut app2 = seed_app(vec![s1.clone()]);
@@ -6266,7 +6266,7 @@ fn draft_home_dir_guard_all_choices_and_close_and_board_only_isolation() {
     // /close from draft returns to last_viewed_session_id with zero hub commands.
     let _ = app.open_draft_session_in_cwd(proj.display().to_string(), None, false);
     assert!(app.view.is_draft());
-    let close_cmds = app.dispatch_slash_command(SlashCommand::ArchiveActive, 1_090);
+    let close_cmds = app.dispatch_slash_command(SlashCommand::CloseActive, 1_090);
     assert!(matches!(close_cmds.as_slice(), [HubCommand::LoadSessionDetail(id)] if id == &s1.id));
     assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
 
@@ -12115,4 +12115,301 @@ fn compact_turn_rollup_opencode_spacing_white_metrics_housekeeping_and_model_pin
         reopen_screen.contains("boom stderr"),
         "failed tool stderr must stay expanded inside clicked turn rollup:\n{reopen_screen}"
     );
+}
+
+#[test]
+fn retire_archive_switcher_sidebar_and_trash_modal_behavior() {
+    let s1 = sample_session("s1", 1, "Open Alpha");
+    let mut s2 = sample_session("s2", 2, "Closed Beta");
+    s2.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 500,
+        parked_before_archive: false,
+    };
+    s2.bucket = None;
+    let mut s3 = sample_session("s3", 3, "Done Board");
+    s3.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Done);
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone(), s3.clone()]);
+
+    // Left Sidebar: 'a' and 'A' are no-ops (never archive).
+    app.view.focus = FocusPane::LeftSessions;
+    app.view.left_cursor_idx = 0;
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 1_000)
+            .is_empty()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_005)
+            .is_empty()
+    );
+
+    // Board: 'a' still marks active (clears disposition/parked).
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s3.id.clone());
+    let board_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 1_010);
+    assert!(matches!(
+        board_cmds.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s3.id && req.disposition == Some(None)
+    ));
+    app.view.fullscreen_board = false;
+
+    // Unified Switcher: closed s2 is immediately visible; 'a'/'A' are no-ops; 'x' on closed sets notice.
+    app.open_switcher("", 1_020);
+    assert!(
+        app.view
+            .switcher
+            .visible_rows()
+            .0
+            .iter()
+            .any(|r| r.session_id == s2.id.as_str())
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 1_025)
+            .is_empty()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_030)
+            .is_empty()
+    );
+    while let Some(idx) = app
+        .view
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s2.id.as_str())
+        && app.view.switcher.selected_idx != idx
+    {
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_035);
+    }
+    let close_closed = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_040);
+    assert!(close_closed.is_empty());
+    assert!(matches!(
+        &app.modal,
+        AppModal::SessionSwitcher { notice: Some(msg), .. }
+            if msg == "Already closed — press d to move to trash."
+    ));
+    // Entering search clears the stuck notice so search input is visible.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1_042);
+    assert!(matches!(
+        &app.modal,
+        AppModal::SessionSwitcher {
+            search_mode: true,
+            notice: None,
+            ..
+        }
+    ));
+    // Reopening closed s2 shields it from SSE kick until UnarchiveSession completes.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_044);
+    let reopen_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_046);
+    assert!(reopen_cmds.contains(&HubCommand::UnarchiveSession(s2.id.clone())));
+    assert_eq!(app.view.pending_unarchive_id.as_ref(), Some(&s2.id));
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 5,
+            payload: HubPayload::SessionUpsert { session: s2.clone() },
+        },
+        1_048,
+    );
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
+    let mut s2_open = s2.clone();
+    s2_open.lifecycle = LifecycleState::Active {
+        slot_number: Some(2),
+        parked: false,
+    };
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 6,
+            payload: HubPayload::SessionUpsert { session: s2_open },
+        },
+        1_049,
+    );
+    assert_eq!(app.view.pending_unarchive_id, None);
+
+    // ConfirmDelete modal copy references trash + 7 days.
+    app.modal = AppModal::ConfirmDelete {
+        targets: vec![(s1.id.clone(), s1.title.clone(), s1.rev)],
+    };
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 2_000);
+    })
+    .unwrap();
+    let del_txt = (0..24)
+        .map(|y| buffer_row_text(&term, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(del_txt.contains("Move to Trash"));
+    assert!(del_txt.contains("kept 7 days"));
+
+    // /trash slash command fetches ListTrash.
+    app.modal = AppModal::None;
+    let trash_cmds = app.dispatch_slash_command(SlashCommand::Trash, 2_010);
+    assert_eq!(
+        trash_cmds,
+        vec![HubCommand::AgyCommand(
+            agy_protocol::wire::AgyCommandRequest::ListTrash
+        )]
+    );
+
+    // TrashSessions modal key handling + 2-step EmptyTrash confirmation.
+    let e1 = agy_protocol::wire::TrashedSessionEntry {
+        session_id: SessionId::from("t1"),
+        title: "First Trashed".into(),
+        cwd: "/tmp/repo".into(),
+        repo_group: "repo".into(),
+        deleted_at_ms: 1_000,
+        expires_at_ms: 1_000 + 7 * 24 * 60 * 60 * 1000,
+        message_count: 2,
+    };
+    let e2 = agy_protocol::wire::TrashedSessionEntry {
+        session_id: SessionId::from("t2"),
+        title: "Second Trashed".into(),
+        cwd: "/tmp/repo".into(),
+        repo_group: "repo".into(),
+        deleted_at_ms: 900,
+        expires_at_ms: 900 + 7 * 24 * 60 * 60 * 1000,
+        message_count: 4,
+    };
+    let reset_trash = |app: &mut App| {
+        app.modal = AppModal::TrashSessions {
+            entries: vec![e1.clone(), e2.clone()],
+            cursor_idx: 0,
+            confirm_empty: false,
+        };
+    };
+
+    reset_trash(&mut app);
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 2_018)
+            .is_empty(),
+        "Ctrl+D must not permanently delete in Trash modal"
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 2_019)
+            .is_empty(),
+        "Alt+D must not permanently delete in Trash modal"
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 2_020);
+    let del_t2 = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), 2_025);
+    assert_eq!(
+        del_t2,
+        vec![HubCommand::AgyCommand(
+            agy_protocol::wire::AgyCommandRequest::DeleteTrash {
+                session_id: "t2".into()
+            }
+        )]
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 2_030);
+    let rest_t1 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 2_035);
+    assert_eq!(
+        rest_t1,
+        vec![HubCommand::AgyCommand(
+            agy_protocol::wire::AgyCommandRequest::RestoreTrash {
+                session_id: "t1".into()
+            }
+        )]
+    );
+    assert!(!app.modal.is_open());
+
+    reset_trash(&mut app);
+    let rest_r = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 2_040);
+    assert_eq!(
+        rest_r,
+        vec![HubCommand::AgyCommand(
+            agy_protocol::wire::AgyCommandRequest::RestoreTrash {
+                session_id: "t1".into()
+            }
+        )]
+    );
+
+    reset_trash(&mut app);
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT), 2_050)
+            .is_empty()
+    );
+    assert!(matches!(
+        app.modal,
+        AppModal::TrashSessions {
+            confirm_empty: true,
+            ..
+        }
+    ));
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 2_055);
+    })
+    .unwrap();
+    let confirm_txt = (0..24)
+        .map(|y| buffer_row_text(&term, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(confirm_txt.contains("Empty 2 trashed session(s) permanently?"));
+
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 2_060)
+            .is_empty()
+    );
+    assert!(matches!(
+        app.modal,
+        AppModal::TrashSessions {
+            confirm_empty: false,
+            ..
+        }
+    ));
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT), 2_065)
+            .is_empty()
+    );
+    let empty_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 2_070);
+    assert_eq!(
+        empty_cmds,
+        vec![HubCommand::AgyCommand(
+            agy_protocol::wire::AgyCommandRequest::EmptyTrash
+        )]
+    );
+    assert!(!app.modal.is_open());
+
+    reset_trash(&mut app);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 2_080);
+    assert!(!app.modal.is_open());
+
+    // trigger_newest_undo picks newest updated_at_ms even when bootstrapped newest-first [B, A].
+    let undo_toast = |id: &str, tok: &str, ts: u64| agy_protocol::session::ToastRecord {
+        id: id.into(),
+        dedupe_key: None,
+        session_id: None,
+        severity: agy_protocol::session::ToastSeverity::Info,
+        title: "Moved to trash".into(),
+        body: id.into(),
+        progress_pct: None,
+        repeat_count: 1,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        expires_at_ms: Some(ts + 8_000),
+        actions: vec![agy_protocol::session::ToastAction {
+            id: "undo".into(),
+            label: "Undo".into(),
+            undo_token: Some(tok.into()),
+            dialog_request_id: None,
+            hotkey_hint: None,
+        }],
+        resolved: false,
+    };
+    app.replica.active_toasts = vec![
+        undo_toast("undo:b", "tok-b", 200),
+        undo_toast("undo:a", "tok-a", 100),
+    ];
+    let newest = crate::reduce::action::trigger_newest_undo(&app);
+    assert_eq!(newest.len(), 1);
+    assert!(matches!(
+        &newest[0],
+        HubCommand::ReplyToastAction { toast_id, .. } if toast_id == "undo:b"
+    ));
 }

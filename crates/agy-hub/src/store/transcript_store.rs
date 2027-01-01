@@ -1001,6 +1001,27 @@ impl TranscriptStore {
         .map_err(io::Error::other)?
     }
 
+    pub fn evict_cached(&self, id: &SessionId) {
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(id);
+    }
+
+    pub async fn evict_locked(&self, id: &SessionId) {
+        let arc_opt = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        if let Some(arc) = arc_opt {
+            let _guard = arc.lock().await;
+            let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
+        } else {
+            self.evict_cached(id);
+        }
+    }
+
     pub async fn remove_session_transcript(&self, id: &SessionId) -> io::Result<()> {
         {
             let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());

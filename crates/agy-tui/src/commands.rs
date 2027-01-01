@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 28] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -40,6 +40,7 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 28] = [
     SlashCommandSpec { name: "gemini-web-status", usage: "/gemini-web-status", summary: "Show Gemini Web bridge status" },
     SlashCommandSpec { name: "poteto-mode", usage: "/poteto-mode [on|off|status|<task>]", summary: "Run task in poteto-mode (Alt+Enter locks for chat)" },
     SlashCommandSpec { name: "pstack", usage: "/pstack [on|off|status|session|lens|<task>]", summary: "Control pstack router, lenses, or run one-shot task" },
+    SlashCommandSpec { name: "trash", usage: "/trash", summary: "Open deleted sessions trash (7-day retention)" },
 ];
 
 pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
@@ -49,9 +50,8 @@ pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "new", usage: "/new [path] [-w <slug>]", summary: "Create a new session in cwd or worktree" },
     SlashCommandSpec { name: "clear", usage: "/clear", summary: "Start a fresh session in current folder" },
     SlashCommandSpec { name: "rename", usage: "/rename [title]", summary: "Rename active session" },
-    SlashCommandSpec { name: "archive", usage: "/archive", summary: "Soft-archive active session" },
-    SlashCommandSpec { name: "close", usage: "/close", summary: "Soft-archive active session" },
-    SlashCommandSpec { name: "delete", usage: "/delete", summary: "Delete active session after confirmation" },
+    SlashCommandSpec { name: "close", usage: "/close", summary: "Close active session" },
+    SlashCommandSpec { name: "delete", usage: "/delete", summary: "Move active session to trash after confirmation" },
     SlashCommandSpec { name: "fork", usage: "/fork", summary: "Fork active session" },
     SlashCommandSpec { name: "copy", usage: "/copy", summary: "Copy last reply to clipboard" },
     SlashCommandSpec { name: "resume", usage: "/resume", summary: "Open session switcher" },
@@ -181,8 +181,9 @@ pub enum SlashCommand {
     ClearSession,
     Quit,
     Rename { title: Option<String> },
-    ArchiveActive,
+    CloseActive,
     DeleteActive,
+    Trash,
     ForkActive,
     Reload,
     Effort(Option<EffortLevel>),
@@ -319,8 +320,9 @@ pub fn parse_slash_command(
         "rename" => Ok(SlashCommand::Rename {
             title: non_empty(rest),
         }),
-        "archive" | "close" => Ok(SlashCommand::ArchiveActive),
+        "close" => Ok(SlashCommand::CloseActive),
         "delete" => Ok(SlashCommand::DeleteActive),
+        "trash" => Ok(SlashCommand::Trash),
         "fork" => Ok(SlashCommand::ForkActive),
         "copy" => Ok(SlashCommand::Clip(ClipTarget::LastReply)),
         "resume" => Ok(SlashCommand::Sessions(None)),
@@ -807,6 +809,7 @@ mod tests {
         let all = autocomplete_slash_commands("/", &dyn_cmds);
         assert_eq!(all.len(), 29);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
+        assert!(all.iter().any(|(u, _)| u == "/trash"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
         assert!(all.iter().any(|(u, _)| u == "/stop"));
         assert!(all.iter().any(|(u, _)| u == "/undo"));
@@ -1103,9 +1106,10 @@ mod tests {
                 title: Some("Demo".into())
             }
         );
-        assert_eq!(p("/archive"), SlashCommand::ArchiveActive);
-        assert_eq!(p("/close"), SlashCommand::ArchiveActive);
+        assert!(matches!(parse_slash_command("/archive", &[]), Some(Err(_))));
+        assert_eq!(p("/close"), SlashCommand::CloseActive);
         assert_eq!(p("/delete"), SlashCommand::DeleteActive);
+        assert_eq!(p("/trash"), SlashCommand::Trash);
         assert_eq!(p("/fork"), SlashCommand::ForkActive);
         assert_eq!(p("/copy"), SlashCommand::Clip(ClipTarget::LastReply));
         assert_eq!(p("/resume"), SlashCommand::Sessions(None));

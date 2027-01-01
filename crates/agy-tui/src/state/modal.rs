@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agy_protocol::session::{EffortLevel, SessionId};
-use agy_protocol::wire::{FolderCandidateDto, SavedAcpSessionEntry};
+use agy_protocol::wire::{FolderCandidateDto, SavedAcpSessionEntry, TrashedSessionEntry};
 
 use crate::widgets::picker_state::PickerConfigTab;
 use crate::widgets::word_edit::TextEditor;
@@ -150,6 +150,11 @@ pub enum AppModal {
     SavedAcpSessions {
         entries: Vec<SavedAcpSessionEntry>,
         cursor_idx: usize,
+    },
+    TrashSessions {
+        entries: Vec<TrashedSessionEntry>,
+        cursor_idx: usize,
+        confirm_empty: bool,
     },
     HomeDirGuard {
         selected_idx: usize,

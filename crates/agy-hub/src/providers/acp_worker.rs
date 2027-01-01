@@ -1109,9 +1109,7 @@ impl AcpWorkerManager {
                     } else {
                         String::from_utf8_lossy(&out.stderr).trim().to_string()
                     },
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 })
             }
             AgyCommandRequest::AuthStatus => {
@@ -1139,8 +1137,7 @@ impl AcpWorkerManager {
                 Ok(AgyCommandResponse {
                     message: format!("ACP ready ({} auth methods)", auth_methods.len()),
                     auth_methods,
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 })
             }
             AgyCommandRequest::ListSavedSessions { cwd } => {
@@ -1231,26 +1228,25 @@ impl AcpWorkerManager {
                 }
                 Ok(AgyCommandResponse {
                     message: format!("Found {} saved ACP sessions", saved_sessions.len()),
-                    auth_methods: vec![],
                     saved_sessions,
-                    loaded_session: None,
+                    ..Default::default()
                 })
             }
             AgyCommandRequest::LoadSavedSession { acp_session_id, .. } => Ok(AgyCommandResponse {
                 message: format!("Requested load of {acp_session_id}"),
-                auth_methods: vec![],
-                saved_sessions: vec![],
-                loaded_session: None,
+                ..Default::default()
             }),
             AgyCommandRequest::GwReload
             | AgyCommandRequest::GwSave
             | AgyCommandRequest::RefreshQuota
             | AgyCommandRequest::RotatePeerKey
-            | AgyCommandRequest::ReloadConfig => Ok(AgyCommandResponse {
+            | AgyCommandRequest::ReloadConfig
+            | AgyCommandRequest::ListTrash
+            | AgyCommandRequest::RestoreTrash { .. }
+            | AgyCommandRequest::DeleteTrash { .. }
+            | AgyCommandRequest::EmptyTrash => Ok(AgyCommandResponse {
                 message: "Handled by hub".to_string(),
-                auth_methods: vec![],
-                saved_sessions: vec![],
-                loaded_session: None,
+                ..Default::default()
             }),
         }
     }

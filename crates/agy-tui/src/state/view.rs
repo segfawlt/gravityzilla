@@ -762,6 +762,7 @@ pub struct ClientViewState {
     pub board_close_undo: Vec<Vec<SessionId>>,
     pub collapsed_elicitations: HashMap<String, crate::state::modal::ElicitationDraft>,
     pub web_chats_loading: bool,
+    pub pending_unarchive_id: Option<SessionId>,
 }
 
 impl ClientViewState {
@@ -846,6 +847,7 @@ impl ClientViewState {
             board_close_undo: Vec::new(),
             collapsed_elicitations: HashMap::new(),
             web_chats_loading: false,
+            pending_unarchive_id: None,
         }
     }
 

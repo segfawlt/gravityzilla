@@ -2121,7 +2121,7 @@ impl AppContext {
         Ok(outcome)
     }
 
-    pub(crate) fn resolve_toast_action_op(
+    pub(crate) async fn resolve_toast_action_op(
         &self,
         toast_id: &str,
         action_id: &str,
@@ -2137,10 +2137,13 @@ impl AppContext {
                 tx: Option<oneshot::Sender<ElicitationReplyRequest>>,
                 action: ElicitationReplyAction,
             },
+            UndoDelete {
+                session_id: String,
+            },
             None,
         }
 
-        let (outcome, post, persisted_opt, cfg_opt, inbox_opt) = {
+        let (outcome, post, persisted_opt, inbox_opt) = {
             let mut meta = self.meta_store.write();
             let (outcome, toast_ev, side_effect) = meta
                 .toast_engine
@@ -2152,25 +2155,16 @@ impl AppContext {
             match outcome {
                 CasOutcome::Applied => {
                     let mut persisted_opt = None;
-                    let mut cfg_opt = None;
                     let post = match side_effect {
                         Some(ToastSideEffect::UndoArchive { session_id }) => {
                             let sid = SessionId::from(session_id.as_str());
                             if meta.unarchive_session(&sid, now).is_some() {
-                                let prev_len =
-                                    meta.runtime_config.session_mux.archived_sessions.len();
-                                meta.runtime_config
-                                    .session_mux
-                                    .archived_sessions
-                                    .retain(|s| s != &session_id);
-                                if meta.runtime_config.session_mux.archived_sessions.len()
-                                    != prev_len
-                                {
-                                    cfg_opt = Some(meta.runtime_config.clone());
-                                }
                                 persisted_opt = Some(meta.to_persisted_meta_file());
                             }
                             SidePost::None
+                        }
+                        Some(ToastSideEffect::UndoDelete { session_id }) => {
+                            SidePost::UndoDelete { session_id }
                         }
                         Some(ToastSideEffect::DialogReply { request_id, choice }) => {
                             let sid = meta
@@ -2207,12 +2201,11 @@ impl AppContext {
                     };
                     meta.idle_notify.notify_waiters();
                     let inbox_opt = has_toast_ev.then(|| meta.toast_engine.inbox());
-                    (outcome, post, persisted_opt, cfg_opt, inbox_opt)
+                    (outcome, post, persisted_opt, inbox_opt)
                 }
                 other => (
                     other,
                     SidePost::None,
-                    None,
                     None,
                     has_toast_ev.then(|| meta.toast_engine.inbox()),
                 ),
@@ -2224,9 +2217,6 @@ impl AppContext {
         }
         if let Some(p) = persisted_opt {
             self.persist_meta_snapshot(&p);
-        }
-        if cfg_opt.is_some() {
-            self.persist_latest_runtime_config();
         }
         match post {
             SidePost::Dialog { tx: Some(tx), choice } => {
@@ -2240,6 +2230,41 @@ impl AppContext {
                     action,
                     values: BTreeMap::new(),
                 });
+            }
+            SidePost::UndoDelete { session_id } => {
+                if let Err(err) = self.restore_trashed_session_op(&session_id).await {
+                    let body = match err {
+                        CoordinatorErr::Empty(st) => format!("HTTP {st}"),
+                        CoordinatorErr::Json(_, val) => val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| val.to_string()),
+                    };
+                    let err_now = now_ms();
+                    let err_inbox = {
+                        let mut meta = self.meta_store.write();
+                        let tid = meta.alloc_id("restore-err");
+                        let ev = meta.toast_engine.upsert(agy_protocol::session::ToastRecord {
+                            id: tid.clone(),
+                            dedupe_key: Some(tid),
+                            session_id: Some(session_id),
+                            severity: agy_protocol::session::ToastSeverity::Error,
+                            title: "Restore failed".into(),
+                            body,
+                            progress_pct: None,
+                            repeat_count: 1,
+                            created_at_ms: err_now,
+                            updated_at_ms: err_now,
+                            expires_at_ms: Some(err_now.saturating_add(8_000)),
+                            actions: Vec::new(),
+                            resolved: false,
+                        });
+                        meta.emit(HubPayload::Toast { event: ev });
+                        meta.toast_engine.inbox()
+                    };
+                    self.persist_inbox_snapshot(&err_inbox);
+                }
             }
             _ => {}
         }

@@ -321,9 +321,7 @@ pub(crate) async fn agy_command(
                 StatusCode::OK,
                 Json(AgyCommandResponse {
                     message,
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 }),
             )
                 .into_response();
@@ -337,9 +335,7 @@ pub(crate) async fn agy_command(
                 StatusCode::OK,
                 Json(AgyCommandResponse {
                     message: format!("Saved {len} Gemini Web bindings"),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 }),
             )
                 .into_response();
@@ -354,9 +350,7 @@ pub(crate) async fn agy_command(
                 StatusCode::OK,
                 Json(AgyCommandResponse {
                     message: "Refreshing usage quota...".to_string(),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 }),
             )
                 .into_response();
@@ -372,9 +366,7 @@ pub(crate) async fn agy_command(
                         StatusCode::OK,
                         Json(AgyCommandResponse {
                             message: "Rotated peer HMAC key".to_string(),
-                            auth_methods: vec![],
-                            saved_sessions: vec![],
-                            loaded_session: None,
+                            ..Default::default()
                         }),
                     )
                         .into_response()
@@ -408,9 +400,7 @@ pub(crate) async fn agy_command(
                 StatusCode::OK,
                 Json(AgyCommandResponse {
                     message: "Reloaded hub config and catalog".to_string(),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
+                    ..Default::default()
                 }),
             )
                 .into_response();
@@ -428,13 +418,103 @@ pub(crate) async fn agy_command(
                     StatusCode::OK,
                     Json(AgyCommandResponse {
                         message: format!("Loaded session {}", acp_session_id.trim()),
-                        saved_sessions: Vec::new(),
                         loaded_session: Some(summary),
-                        auth_methods: Vec::new(),
+                        ..Default::default()
                     }),
                 )
                     .into_response(),
                 Err(err) => coordinator_err_response(err),
+            };
+        }
+        AgyCommandRequest::ListTrash => {
+            let store = ctx.trash_store.clone();
+            let now = crate::now_ms();
+            let trashed_sessions = match tokio::task::spawn_blocking(move || store.list_trashed(now))
+                .await
+            {
+                Ok(list) => list,
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            let count = trashed_sessions.len();
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: if count == 0 {
+                        "Trash is empty".to_string()
+                    } else {
+                        format!("{count} session(s) in trash")
+                    },
+                    trashed_sessions,
+                    ..Default::default()
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::RestoreTrash { ref session_id } => {
+            return match ctx.restore_trashed_session_op(session_id).await {
+                Ok(summary) => {
+                    let store = ctx.trash_store.clone();
+                    let now = crate::now_ms();
+                    let trashed_sessions =
+                        tokio::task::spawn_blocking(move || store.list_trashed(now))
+                            .await
+                            .unwrap_or_default();
+                    (
+                        StatusCode::OK,
+                        Json(AgyCommandResponse {
+                            message: format!("Restored \"{}\"", summary.title),
+                            loaded_session: Some(summary),
+                            trashed_sessions,
+                            ..Default::default()
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(err) => coordinator_err_response(err),
+            };
+        }
+        AgyCommandRequest::DeleteTrash { ref session_id } => {
+            let sid = agy_protocol::session::SessionId::from(session_id.as_str());
+            let store = ctx.trash_store.clone();
+            let now = crate::now_ms();
+            let del_res = tokio::task::spawn_blocking(move || {
+                let removed = store.delete_permanently(&sid)?;
+                let trashed_sessions = store.list_trashed(now);
+                Ok::<_, std::io::Error>((removed, trashed_sessions))
+            })
+            .await;
+            return match del_res {
+                Ok(Ok((removed, trashed_sessions))) => (
+                    StatusCode::OK,
+                    Json(AgyCommandResponse {
+                        message: if removed {
+                            "Permanently deleted session".to_string()
+                        } else {
+                            "Trash entry not found".to_string()
+                        },
+                        trashed_sessions,
+                        ..Default::default()
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+        }
+        AgyCommandRequest::EmptyTrash => {
+            let store = ctx.trash_store.clone();
+            let res = tokio::task::spawn_blocking(move || store.empty_trash()).await;
+            return match res {
+                Ok(Ok(count)) => (
+                    StatusCode::OK,
+                    Json(AgyCommandResponse {
+                        message: format!("Emptied {count} trashed session(s)"),
+                        ..Default::default()
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             };
         }
         _ => {}
@@ -453,9 +533,13 @@ pub(crate) async fn agy_command_remote(
     match req {
         AgyCommandRequest::ListSavedSessions { .. }
         | AgyCommandRequest::LoadSavedSession { .. }
+        | AgyCommandRequest::ListTrash
+        | AgyCommandRequest::RestoreTrash { .. }
         | AgyCommandRequest::RefreshQuota
         | AgyCommandRequest::ReloadConfig => agy_command(State(ctx), Json(req)).await,
         AgyCommandRequest::RotatePeerKey
+        | AgyCommandRequest::DeleteTrash { .. }
+        | AgyCommandRequest::EmptyTrash
         | AgyCommandRequest::AuthStatus
         | AgyCommandRequest::Logout
         | AgyCommandRequest::GwReload

@@ -2474,3 +2474,133 @@ for raw in sys.stdin:
     sse_task.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn delete_trash_undo_and_permanent_delete_end_to_end() {
+    let base = TempBase::new("trash-e2e");
+    let work_dir = base.0.join("repo");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let mut app = App::new(work_dir.display().to_string());
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let _ = app.apply_bootstrap(boot);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    // Create a non-empty session on the live hub.
+    let created = client
+        .create_session(&CreateSessionRequest {
+            cwd: work_dir.display().to_string(),
+            title: Some("Trashable".into()),
+            initial_prompt: Some(SendPromptRequest {
+                client_msg_id: "trash-msg-1".into(),
+                text: "keep me across trash undo".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.contains_key(&created.id)
+    })
+    .await;
+    let det = client.get_session_detail(created.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_000);
+
+    // Delete via Switcher 'd' -> ConfirmDelete 'y'.
+    let key = |code, mods| KeyEvent::new(code, mods);
+    app.open_switcher("", 1_010);
+    let _ = app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE), 1_015);
+    assert!(matches!(app.modal, AppModal::ConfirmDelete { .. }));
+    let del_cmds = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE), 1_020);
+    for cmd in del_cmds {
+        if let HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev,
+            only_if_empty,
+        } = cmd
+        {
+            client
+                .delete_session_cas(session_id.as_str(), expected_rev, only_if_empty)
+                .await
+                .unwrap();
+        }
+    }
+
+    drain_until(&mut app, &mut sse_rx, |a| {
+        !a.replica.sessions.contains_key(&created.id)
+            && a.replica
+                .active_toasts
+                .iter()
+                .any(|t| t.title == "Moved to trash" && t.session_id.as_deref() == Some(created.id.as_str()))
+    })
+    .await;
+
+    let trash_after_del = client
+        .agy_command(&agy_protocol::wire::AgyCommandRequest::ListTrash)
+        .await
+        .unwrap();
+    assert_eq!(trash_after_del.trashed_sessions.len(), 1);
+    assert_eq!(trash_after_del.trashed_sessions[0].session_id, created.id);
+
+    // Undo via Alt+Z toast action restores session metadata + transcript on live hub.
+    let undo_cmds = app.handle_key(key(KeyCode::Char('z'), KeyModifiers::ALT), 1_030);
+    assert!(!undo_cmds.is_empty(), "Alt+Z should emit ReplyToastAction");
+    for cmd in undo_cmds {
+        if let HubCommand::ReplyToastAction { toast_id, req } = cmd {
+            let status = client.reply_action(&toast_id, &req).await.unwrap();
+            assert!(status.is_success());
+        }
+    }
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.contains_key(&created.id)
+    })
+    .await;
+    let restored_det = client.get_session_detail(created.id.as_str()).await.unwrap();
+    assert!(
+        restored_det
+            .messages
+            .iter()
+            .any(|m| m.text == "keep me across trash undo")
+    );
+    let trash_after_undo = client
+        .agy_command(&agy_protocol::wire::AgyCommandRequest::ListTrash)
+        .await
+        .unwrap();
+    assert!(trash_after_undo.trashed_sessions.is_empty());
+
+    // Delete again and permanently remove via DeleteTrash.
+    client
+        .delete_session_cas(created.id.as_str(), None, false)
+        .await
+        .unwrap();
+    let trash_before_perm = client
+        .agy_command(&agy_protocol::wire::AgyCommandRequest::ListTrash)
+        .await
+        .unwrap();
+    assert_eq!(trash_before_perm.trashed_sessions.len(), 1);
+    client
+        .agy_command(&agy_protocol::wire::AgyCommandRequest::DeleteTrash {
+            session_id: created.id.0.clone(),
+        })
+        .await
+        .unwrap();
+    let trash_after_perm = client
+        .agy_command(&agy_protocol::wire::AgyCommandRequest::ListTrash)
+        .await
+        .unwrap();
+    assert!(trash_after_perm.trashed_sessions.is_empty());
+
+    sse_task.abort();
+    srv.shutdown().await;
+}

@@ -17,6 +17,9 @@ pub enum ToastSideEffect {
     UndoArchive {
         session_id: String,
     },
+    UndoDelete {
+        session_id: String,
+    },
     DialogReply {
         request_id: String,
         choice: String,
@@ -35,10 +38,17 @@ struct DialogEntry {
     choice: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoKind {
+    Close,
+    Delete,
+}
+
 #[derive(Debug, Clone)]
 struct UndoEntry {
     toast_id: String,
     session_id: String,
+    kind: UndoKind,
     expires_at_ms: u64,
     used: bool,
     resolved_at_ms: Option<u64>,
@@ -551,6 +561,47 @@ impl ToastEngine {
         ttl_ms: u64,
         now_ms: u64,
     ) -> ToastEvent {
+        self.register_undo_kind(
+            UndoKind::Close,
+            "Session closed",
+            session_id,
+            session_title,
+            undo_token,
+            ttl_ms,
+            now_ms,
+        )
+    }
+
+    pub fn register_undo_delete(
+        &mut self,
+        session_id: &str,
+        session_title: &str,
+        undo_token: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> ToastEvent {
+        self.register_undo_kind(
+            UndoKind::Delete,
+            "Moved to trash",
+            session_id,
+            session_title,
+            undo_token,
+            ttl_ms,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_undo_kind(
+        &mut self,
+        kind: UndoKind,
+        title: &str,
+        session_id: &str,
+        session_title: &str,
+        undo_token: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> ToastEvent {
         let (toast_id, exp) = (format!("undo:{undo_token}"), now_ms.saturating_add(ttl_ms));
         let dedupe = format!("undo:{undo_token}");
         self.prune(now_ms);
@@ -560,6 +611,7 @@ impl ToastEngine {
             UndoEntry {
                 toast_id: toast_id.clone(),
                 session_id: session_id.into(),
+                kind,
                 expires_at_ms: exp,
                 used: false,
                 resolved_at_ms: None,
@@ -570,7 +622,7 @@ impl ToastEngine {
             dedupe_key: Some(dedupe),
             session_id: Some(session_id.into()),
             severity: ToastSeverity::Info,
-            title: "Session archived".into(),
+            title: title.into(),
             body: session_title.into(),
             progress_pct: None,
             repeat_count: 1,
@@ -651,15 +703,19 @@ impl ToastEngine {
         }
         e.used = true;
         e.resolved_at_ms = Some(now_ms);
-        let (tid, sid) = (e.toast_id.clone(), e.session_id.clone());
+        let (tid, sid, kind) = (e.toast_id.clone(), e.session_id.clone(), e.kind);
         self.mark_resolved(&tid, now_ms);
+        let side = match kind {
+            UndoKind::Close => ToastSideEffect::UndoArchive { session_id: sid },
+            UndoKind::Delete => ToastSideEffect::UndoDelete { session_id: sid },
+        };
         (
             CasOutcome::Applied,
             Some(ToastEvent::Resolve {
                 toast_id: tid,
                 by_action: Some(action_id.into()),
             }),
-            Some(ToastSideEffect::UndoArchive { session_id: sid }),
+            Some(side),
         )
     }
 
@@ -858,12 +914,36 @@ mod tests {
 
         e.register_undo_archive("s1", "T", "u1", 1000, 100);
         assert_eq!(
+            e.active.last().map(|t| t.title.as_str()),
+            Some("Session closed")
+        );
+        assert_eq!(
             e.resolve_toast_action("undo:u1", "undo", Some("u1"), 500).0,
             CasOutcome::Applied
         );
         assert_eq!(
             e.resolve_toast_action("undo:u1", "undo", Some("u1"), 600).0,
             CasOutcome::Conflict
+        );
+
+        let del_ev = e.register_undo_delete("s2", "Deleted Title", "u2", 1000, 700);
+        assert!(matches!(
+            del_ev,
+            ToastEvent::Upsert { ref record }
+                if record.title == "Moved to trash" && record.body == "Deleted Title"
+        ));
+        assert_eq!(
+            e.resolve_toast_action("undo:u2", "undo", Some("u2"), 800),
+            (
+                CasOutcome::Applied,
+                Some(ToastEvent::Resolve {
+                    toast_id: "undo:u2".into(),
+                    by_action: Some("undo".into()),
+                }),
+                Some(ToastSideEffect::UndoDelete {
+                    session_id: "s2".into(),
+                }),
+            )
         );
     }
 

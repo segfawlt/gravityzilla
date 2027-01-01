@@ -1958,7 +1958,7 @@ fn format_conflict_error(op: &str, status: StatusCode, collected: &[u8]) -> Stri
     }
     if let Ok(summary) = serde_json::from_slice::<SessionSummaryLite>(collected) {
         if summary.lifecycle.is_archived() {
-            return format!("{prefix}: session is archived");
+            return format!("{prefix}: session is closed");
         }
         return format!("{prefix}: stale triage_rev (latest rev={})", summary.triage.rev);
     }
