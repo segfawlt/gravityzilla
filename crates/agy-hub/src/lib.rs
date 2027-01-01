@@ -549,6 +549,7 @@ impl AppContext {
                     entry.live_turn_output_tokens = None;
                     entry.busy_step = None;
                     entry.external_run_anchor = None;
+                    entry.gw_status = None;
                     entry.last_read_seq = 0;
                     entry.last_completed_turn_seq = reset_seq;
                     entry.rev = entry.rev.saturating_add(1);

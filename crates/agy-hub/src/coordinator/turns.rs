@@ -33,7 +33,7 @@ use crate::providers::btw_runner::{
     DEFAULT_BTW_TIMEOUT, MAX_BTW_OUTPUT_BYTES, build_main_context_snapshot,
     run_btw_turn_with_fallback, spawn_clean_btw_conversation,
 };
-use crate::providers::gemini_web::{GwChatBinding, save_chat_bindings_0600};
+use crate::providers::gemini_web::GwChatBinding;
 use crate::store::meta_store::{PersistedMetaFile, SessionMetaEntry};
 use crate::store::transcript_store::{
     RevertedTurnEntry, TurnCheckpoint, is_valid_session_filename,
@@ -234,6 +234,7 @@ impl AppContext {
                 entry.accumulated_work_ms = 0;
                 entry.live_turn_output_tokens = None;
                 entry.busy_step = None;
+                entry.gw_status = None;
                 entry.margin_preview.outcome_label = None;
                 entry.margin_preview.outcome_kind = None;
                 entry.margin_preview.steps_done = 0;
@@ -389,8 +390,8 @@ impl AppContext {
                     });
                 (b, None)
             };
-            if let Some(bindings) = bindings_to_save {
-                let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+            if bindings_to_save.is_some() {
+                let _ = self.save_gw_bindings();
             }
             self.spawn_gw_turn(
                 sid,
@@ -1054,6 +1055,7 @@ impl AppContext {
             entry.accumulated_work_ms = 0;
             entry.live_turn_output_tokens = None;
             entry.busy_step = None;
+            entry.gw_status = None;
             entry.margin_preview.outcome_label = None;
             entry.margin_preview.outcome_kind = None;
             entry.margin_preview.steps_done = 0;
@@ -1428,8 +1430,8 @@ impl AppContext {
                     .transcript_store
                     .append_messages_locked(&sid, &mut t_guard, &new_msgs);
                 drop(t_guard);
-                if let Some(bindings) = bindings_to_save {
-                    let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+                if bindings_to_save.is_some() {
+                    let _ = self.save_gw_bindings();
                 }
                 self.persist_meta_snapshot(&persisted);
                 self.spawn_gw_turn(id, asst_msg_id, model_id, binding, hist, attachments);
@@ -2047,6 +2049,8 @@ impl AppContext {
                 entry.busy_step = None;
                 entry.bg_tasks.clear();
                 entry.queued_prompts.clear();
+                entry.gw_status = None;
+                entry.external_run_anchor = None;
                 entry.rev = entry.rev.saturating_add(1);
                 entry.updated_at_ms = now;
             }
@@ -2233,6 +2237,8 @@ impl AppContext {
                                 entry.busy_step = None;
                                 entry.bg_tasks.clear();
                                 entry.queued_prompts.clear();
+                                entry.gw_status = None;
+                                entry.external_run_anchor = None;
                             }
                             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
                             let _ =

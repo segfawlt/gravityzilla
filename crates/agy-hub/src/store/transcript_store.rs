@@ -161,6 +161,7 @@ impl SessionTranscript {
     fn is_terminal_failure_text(text: &str) -> bool {
         text.trim() == "[compact cancelled]"
             || text.contains("ACP worker error:")
+            || text.contains("Gemini Web error:")
             || text.contains("[Quota exhausted (0%) — paused;")
     }
 
@@ -295,7 +296,7 @@ impl SessionTranscript {
                     && self.messages.get(idx + 1).is_some_and(|after| {
                         after.role == MessageRole::Assistant
                             && !after.text.trim().is_empty()
-                            && !after.text.contains("ACP worker error:")
+                            && !Self::is_terminal_failure_text(&after.text)
                             && !after.text.contains("[compact cancelled]")
                     })
             })

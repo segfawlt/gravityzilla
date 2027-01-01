@@ -4,7 +4,7 @@ use agy_protocol::wire::HubPayload;
 use crate::domain::triage::TriageDag;
 use crate::providers::acp::reap_orphaned_worker_pids;
 use crate::providers::gemini_web::{
-    AnchorRecoveryOutcome, reconcile_external_run_anchor, save_chat_bindings_0600,
+    AnchorRecoveryOutcome, reconcile_external_run_anchor_for_account,
 };
 use crate::{AppContext, now_ms};
 
@@ -33,8 +33,20 @@ impl AppContext {
                     Err(_) => continue,
                 };
                 let local_msgs = { t_arc.lock().await.snapshot_messages() };
-                let outcome =
-                    reconcile_external_run_anchor(&gw_cfg, &anchor, &local_msgs, now_ms()).await;
+                let account = self.coordinator.with_chat_bindings(|bindings| {
+                    bindings
+                        .get(&sid.0)
+                        .and_then(|b| b.account.as_deref())
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                });
+                let outcome = reconcile_external_run_anchor_for_account(
+                    &gw_cfg,
+                    &anchor,
+                    account,
+                    &local_msgs,
+                    now_ms(),
+                )
+                .await;
 
                 match outcome {
                     AnchorRecoveryOutcome::Recovered(mut msgs) => {
@@ -46,6 +58,28 @@ impl AppContext {
                             && let Some(first) = msgs.first_mut()
                         {
                             first.id = last.id.clone();
+                            if let Some(prev_th) =
+                                last.thought.as_deref().filter(|s| !s.trim().is_empty())
+                            {
+                                match first.thought {
+                                    None => first.thought = Some(prev_th.to_string()),
+                                    Some(ref mut ft) if ft.trim().is_empty() => {
+                                        *ft = prev_th.to_string();
+                                    }
+                                    Some(ref mut ft)
+                                        if !ft.starts_with(prev_th)
+                                            && !ft.starts_with(prev_th.trim_end()) =>
+                                    {
+                                        let sep = if prev_th.ends_with('\n') {
+                                            "\n"
+                                        } else {
+                                            "\n\n"
+                                        };
+                                        *ft = format!("{prev_th}{sep}{ft}");
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
                         }
                         let mut new_count = t_guard.messages.len();
                         for m in &msgs {
@@ -72,6 +106,7 @@ impl AppContext {
                                     entry.live_turn_output_tokens = None;
                                     entry.busy_step = None;
                                     entry.external_run_anchor = None;
+                                    entry.gw_status = None;
                                     entry.message_count = new_count;
                                     entry.updated_at_ms = now;
                                     entry.last_completed_turn_seq = next_seq;
@@ -124,17 +159,17 @@ impl AppContext {
                         }
                         let final_count = t_guard.messages.len();
                         drop(t_guard);
-                        let updated_bindings =
+                        let updated_binding =
                             self.coordinator.with_chat_bindings_mut(|bindings| {
                                 if let Some(b) = bindings.get_mut(&sid.0) {
                                     b.synced_message_count = final_count;
-                                    Some(bindings.clone())
+                                    true
                                 } else {
-                                    None
+                                    false
                                 }
                             });
-                        if let Some(bindings) = updated_bindings {
-                            let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+                        if updated_binding {
+                            let _ = self.save_gw_bindings();
                         }
                         self.append_transcript_if_exists(&sid, &msgs).await;
                         self.persist_meta_snapshot(&persisted);
@@ -155,6 +190,7 @@ impl AppContext {
                                     entry.live_turn_output_tokens = None;
                                     entry.busy_step = None;
                                     entry.external_run_anchor = None;
+                                    entry.gw_status = None;
                                     entry.updated_at_ms = now;
                                     entry.last_completed_turn_seq = next_seq;
                                     entry.rev = entry.rev.saturating_add(1);

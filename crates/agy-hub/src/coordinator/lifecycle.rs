@@ -24,7 +24,7 @@ use crate::providers::acp::{
 use crate::providers::acp_worker::LoadedAcpSessionSnapshot;
 use crate::providers::btw_runner::spawn_clean_btw_conversation;
 use crate::providers::gemini_web::{
-    GwChatBinding, fetch_web_chat_messages_for_account, save_chat_bindings_0600,
+    GwChatBinding, coalesce_consecutive_assistant_messages, fetch_web_chat_messages_for_account,
 };
 use crate::store::meta_store::SessionMetaEntry;
 use crate::store::transcript_store::{
@@ -845,15 +845,12 @@ impl AppContext {
             let _ = tx.send(true);
         }
         self.coordinator.remove_runtime(&sid);
-        let removed_binding = self
+        let removed_gw_binding = self
             .coordinator
-            .with_chat_bindings_mut(|bindings| bindings.remove(&id).map(|val| (val, bindings.clone())));
-        let removed_gw_binding = if let Some((val, updated_bindings)) = removed_binding {
-            let _ = save_chat_bindings_0600(&self.state_dir, &updated_bindings);
-            Some(val)
-        } else {
-            None
-        };
+            .with_chat_bindings_mut(|bindings| bindings.remove(&id));
+        if removed_gw_binding.is_some() {
+            let _ = self.save_gw_bindings();
+        }
         self.persist_inbox_snapshot(&inbox);
         self.persist_meta_snapshot(&persisted);
         self.acp_manager().close_session(&id).await;
@@ -1024,11 +1021,10 @@ impl AppContext {
             (summary, persisted)
         };
         if let Some(binding) = gw_binding {
-            let updated_bindings = self.coordinator.with_chat_bindings_mut(|bindings| {
+            self.coordinator.with_chat_bindings_mut(|bindings| {
                 bindings.insert(id.to_string(), binding);
-                bindings.clone()
             });
-            let _ = save_chat_bindings_0600(&self.state_dir, &updated_bindings);
+            let _ = self.save_gw_bindings();
         }
         self.persist_meta_snapshot(&persisted);
         Ok(summary)
@@ -1111,6 +1107,8 @@ impl AppContext {
                 entry.queued_prompts.clear();
                 entry.quota_wait = None;
                 entry.bg_tasks.clear();
+                entry.gw_status = None;
+                entry.external_run_anchor = None;
                 if was_working {
                     entry.phase = SessionPhase::Aborted;
                     entry.started_work_at_ms = None;
@@ -1632,10 +1630,11 @@ impl AppContext {
                     .filter(|t| !t.trim().is_empty()),
             )
         };
-        let (raw_title, msgs, resolved_account) =
+        let (raw_title, raw_msgs, resolved_account) =
             fetch_web_chat_messages_for_account(&cfg, &req.cid, req_account)
                 .await
                 .unwrap_or_else(|_| (String::new(), Vec::new(), req_account));
+        let msgs = coalesce_consecutive_assistant_messages(raw_msgs);
         let title = if !raw_title.trim().is_empty() {
             raw_title
         } else {
@@ -1677,28 +1676,82 @@ impl AppContext {
         };
         let mut t_guard = t_arc.lock().await;
         let cur_len = t_guard.messages.len();
-        let new_msgs: Vec<ChatMessage> = if msgs.len() > cur_len {
+        let mut updated_placeholder: Option<ChatMessage> = None;
+        if cur_len > 0
+            && let Some(last_local) = t_guard.messages.last()
+            && last_local.role == MessageRole::Assistant
+            && last_local.text.trim().is_empty()
+            && last_local.tool_calls.is_empty()
+            && let Some(remote_match) = msgs.get(cur_len.saturating_sub(1))
+            && remote_match.role == MessageRole::Assistant
+            && !remote_match.text.trim().is_empty()
+        {
+            let mut merged = last_local.clone();
+            merged.text = remote_match.text.clone();
+            if let Some(ref rth) = remote_match.thought
+                && !rth.trim().is_empty()
+            {
+                match merged.thought {
+                    None => merged.thought = Some(rth.clone()),
+                    Some(ref mut lth) if lth.trim().is_empty() => *lth = rth.clone(),
+                    Some(ref mut lth)
+                        if !rth.starts_with(lth.as_str()) && !rth.starts_with(lth.trim_end()) =>
+                    {
+                        lth.push_str("\n\n");
+                        lth.push_str(rth);
+                    }
+                    Some(_) => *merged.thought.as_mut().unwrap() = rth.clone(),
+                }
+            }
+            merged.is_recovered = remote_match.is_recovered;
+            updated_placeholder = Some(merged);
+        }
+        let last_local_asst_text = updated_placeholder
+            .as_ref()
+            .map(|m| m.text.trim().to_string())
+            .or_else(|| {
+                t_guard
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::Assistant && !m.text.trim().is_empty())
+                    .map(|m| m.text.trim().to_string())
+            });
+        let mut new_msgs: Vec<ChatMessage> = if msgs.len() > cur_len {
             msgs[cur_len..].to_vec()
         } else {
             Vec::new()
         };
+        if let Some(first_new) = new_msgs.first()
+            && first_new.role == MessageRole::Assistant
+            && !first_new.text.trim().is_empty()
+            && last_local_asst_text.as_deref() == Some(first_new.text.trim())
+        {
+            new_msgs.remove(0);
+        }
+        let mut emitted_msgs: Vec<ChatMessage> = Vec::new();
+        if let Some(ref ph) = updated_placeholder {
+            emitted_msgs.push(ph.clone());
+        }
+        emitted_msgs.extend(new_msgs.iter().cloned());
 
-        let (summary, persisted, bindings_opt) = {
+        let (summary, persisted, save_bindings) = {
             let mut meta = self.meta_store.write();
             let now = now_ms();
-            let bindings_opt;
+            let existed = meta.sessions.contains_key(&target_sid);
+            let save_bindings;
 
-            let summary = if meta.sessions.contains_key(&target_sid) {
+            let summary = if existed {
                 if let Some(entry) = meta.sessions.get_mut(&target_sid) {
                     if (entry.title.trim().is_empty() || entry.title == req.cid) && title != req.cid {
                         entry.title = title.clone();
                         entry.rev = entry.rev.saturating_add(1);
                     }
-                    if !new_msgs.is_empty() {
+                    if !emitted_msgs.is_empty() {
                         entry.message_count = cur_len + new_msgs.len();
                         entry.updated_at_ms = now;
                         entry.rev = entry.rev.saturating_add(1);
-                        entry.last_message_preview = new_msgs
+                        entry.last_message_preview = emitted_msgs
                             .iter()
                             .rev()
                             .find(|m| !m.text.is_empty())
@@ -1706,7 +1759,13 @@ impl AppContext {
                             .or_else(|| entry.last_message_preview.clone());
                     }
                 }
-                bindings_opt = self.coordinator.with_chat_bindings_mut(|bindings| {
+                for m in &emitted_msgs {
+                    meta.emit(HubPayload::MessageAppended {
+                        session_id: target_sid.0.clone(),
+                        message: m.clone(),
+                    });
+                }
+                save_bindings = self.coordinator.with_chat_bindings_mut(|bindings| {
                     let mut changed = false;
                     if let Some(b) = bindings.get_mut(target_sid.0.as_str()) {
                         let next_synced = cur_len + new_msgs.len();
@@ -1721,7 +1780,7 @@ impl AppContext {
                             changed = true;
                         }
                     }
-                    changed.then(|| bindings.clone())
+                    changed
                 });
                 let s = meta.to_summary_lite(&target_sid).unwrap();
                 meta.emit(HubPayload::SessionUpsert { session: s.clone() });
@@ -1783,7 +1842,7 @@ impl AppContext {
                 let s = entry.to_summary_lite(&meta.toast_engine);
                 meta.insert_session(entry);
                 meta.emit(HubPayload::SessionUpsert { session: s.clone() });
-                bindings_opt = Some(self.coordinator.with_chat_bindings_mut(|bindings| {
+                self.coordinator.with_chat_bindings_mut(|bindings| {
                     bindings.insert(
                         target_sid.0.clone(),
                         GwChatBinding {
@@ -1795,27 +1854,27 @@ impl AppContext {
                             account: resolved_account.map(|a| a.to_string()),
                         },
                     );
-                    bindings.clone()
-                }));
+                });
+                save_bindings = true;
                 s
             };
             meta.mark_dirty(true);
-            (summary, meta.to_persisted_meta_file(), bindings_opt)
+            (summary, meta.to_persisted_meta_file(), save_bindings)
         };
 
-        for m in &new_msgs {
+        for m in &emitted_msgs {
             t_guard.fold_message(m.clone());
         }
         drop(t_guard);
 
-        if !new_msgs.is_empty() {
+        if !emitted_msgs.is_empty() {
             let _ = self
                 .transcript_store
-                .append_messages(&target_sid, &new_msgs)
+                .append_messages(&target_sid, &emitted_msgs)
                 .await;
         }
-        if let Some(bindings) = bindings_opt {
-            let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+        if save_bindings {
+            let _ = self.save_gw_bindings();
         }
         self.persist_meta_snapshot(&persisted);
         Ok(summary)
