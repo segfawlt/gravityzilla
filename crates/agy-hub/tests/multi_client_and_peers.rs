@@ -388,9 +388,10 @@ fn ensure_agy_ctl_binary() -> &'static PathBuf {
     AGY_CTL_BIN.get_or_init(|| {
         let exe = std::env::current_exe().unwrap();
         let target_profile_dir = exe
-            .parent()
+            .ancestors()
+            .find(|p| matches!(p.file_name().and_then(|s| s.to_str()), Some("deps" | "build")))
             .and_then(Path::parent)
-            .expect("test binary must live under target/<profile>/deps");
+            .expect("test binary must live under target/<profile>/{deps,build}");
         let candidate = target_profile_dir.join("agy-ctl");
         if candidate.is_file() {
             return candidate;
@@ -403,6 +404,9 @@ fn ensure_agy_ctl_binary() -> &'static PathBuf {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(workspace_root)
             .args(["build", "-p", "agy-ctl"]);
+        if let Some(target_dir) = target_profile_dir.parent() {
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
         if target_profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
             cmd.arg("--release");
         }
